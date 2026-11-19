@@ -45,6 +45,9 @@ public:
     void showCurveType(bool use_right, WaveCurveType type);
     void tryRefreshLegend();
     void markGapAllCurves();
+    // 阶段边界标记透传：时间轴上画竖直虚线并标注阶段名
+    void appendMarker(double time, const QString& label);
+    void clearMarkers();
     void setLeftYMaxFloor(double maxClamp);
     void setRightYMaxFloor(double maxClamp);
 

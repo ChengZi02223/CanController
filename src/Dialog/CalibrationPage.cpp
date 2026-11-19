@@ -22,7 +22,32 @@
 static constexpr int kRampCloseTimeoutMs = 60 * 1000;
 // 判定到达0%开度的位置容差（0x6301原始位置刻度0~1000）
 static constexpr int kZeroPosTolerance = 2;
-static constexpr int kPhaseTailGuardMs = 20;
+// 阶段"补发尾帧"相对设定时刻的提前量：尾帧落在 (设定时刻 - 本值)，
+// 与下一阶段首帧（正好落在设定时刻）空出这段时间，避免两帧挤在同一毫秒。
+static constexpr int kPhaseTailGuardMs = 100;
+// 尾帧直发前，先把队列里残留的帧排空的上限（正常是立刻返回）
+static constexpr int kTailDrainTimeoutMs = 50;
+// 尾帧同步直写的重试参数：CAN_Write 遇到 TX 满会立即失败，单次直发可能丢帧
+static constexpr int kTailRetryCount = 3;
+static constexpr int kTailRetryIntervalMs = 10;
+// 【临时方案开关】开环/往复的阶段补发帧改为"同步直写总线 + 重试"，不再走
+// CanManager 队列。置 false 即回退到原来的队列发送。
+// 原因：队列路径上 CAN_Write 返回 TX 满时，CanManager 因为 allow_retry=false
+// 会把这一帧直接丢弃（不会回队重试），实测最后一个阶段末段的帧在总线上消失，
+// 该阶段实际保持时长因此不足。直发能立刻拿到成功/失败并就地重试。
+static constexpr bool kOpenLoopDirectSend = true;
+// 闭环往复的补发周期：单片机侧按"每个阶段收到 12 条指令"校验，
+// 开环用的 500ms 网格在 5s 内只能放下 11 条。455ms 网格 + 阶段加长
+// kClosedLoopPhaseExtraMs(100ms) 后：阶段 5100ms，网格 0/455/.../5005
+// 正好 12 帧且首帧→末帧跨度 ≈5005ms（设备侧量到的阶段时长够 5 秒），
+// 末帧距下一阶段首帧还有 95ms，不会撞车。仅闭环生效；开环仍 500ms 网格。
+static constexpr int kClosedLoopResendIntervalMs = 455;
+// 闭环往复每阶段的加长量：设备按"首帧→末帧"量阶段时长，
+// 5000ms 阶段里 12 帧只能铺到 4550ms（设备 log 实测 4.55s），
+// 把阶段加长到 5100ms 让 12 帧铺满 5005ms。循环总周期相应变为 30.6s。
+static constexpr int kClosedLoopPhaseExtraMs = 300;
+// 界面"中位/工作位停留时间"的合法上限，防止误填超大值把循环拖死
+static constexpr int kMaxStayTimeMs = 600000;
 
 CalibrationPage::CalibrationPage(QWidget* parent)
     : QWidget(parent) {
@@ -48,7 +73,7 @@ void CalibrationPage::InitPage() {
 
     auto left_layout = new QVBoxLayout();
     basic_info_bar_ = new BasicInfoBar(kVal, this);
-    basic_info_bar_->setEnabled(false);
+    basic_info_bar_->SetChannelCountEnabledOnly(true);
 
     left_layout->addWidget(basic_info_bar_);
     left_layout->addWidget(CreateControlArea());
@@ -473,6 +498,12 @@ bool CalibrationPage::StartLoopCycle() {
     CloseTimer(kSideOne);
     CloseTimer(kSideTwo);
 
+    // 新一次运行清掉上一轮的阶段标记：m_time 跨运行累计，旧标记会落在
+    // 本次曲线中间，看起来就是"标记位置不对/阶段已切线还没出来"。
+    if (m_wavePlot) {
+        m_wavePlot->clearMarkers();
+    }
+
     is_open_running_.store(true);
     open_loop_thread_ = QThread::create([this]() {
         ExecuteLoopCycle();
@@ -571,9 +602,11 @@ void CalibrationPage::ExecuteLoopCycle() {
     if(cur_loop_mode_ == kOpenLoop) {
         percent_1 = output_cycle_1_edit_->text().toInt();
         percent_2 = output_cycle_1_edit_->text().toInt();
-        cycle_count = cycle_count_edit_->text().toInt();
-        neutral_stay_time = neutral_time_edit_->text().toInt();
-        work_stay_time = work_time_edit_->text().toInt();
+        // 停留时间按界面设定值执行：非法/越界输入钳到 [0, 600000]ms，
+        // 循环次数至少 1 次，避免手填 0 或负数时循环直接跳过
+        cycle_count = qBound(1, cycle_count_edit_->text().toInt(), 1000);
+        neutral_stay_time = qBound(0, neutral_time_edit_->text().toInt(), kMaxStayTimeMs);
+        work_stay_time    = qBound(0, work_time_edit_->text().toInt(), kMaxStayTimeMs);
         send_target_1_cmd = SDO_PWM_OPEN_1_VALUE_CMD;
         send_target_2_cmd = SDO_PWM_OPEN_2_VALUE_CMD;
         cur_fa_val_1_cmd_ = SDO_WRITE_CLOSE_1_CMD;
@@ -583,8 +616,11 @@ void CalibrationPage::ExecuteLoopCycle() {
         percent_1 = target_edit_->text().toInt();
         percent_2 = target_edit_->text().toInt();
         cycle_count = 1;
-        neutral_stay_time = kCloseCycleWaitTime * 1000;
-        work_stay_time = kCloseCycleWaitTime * 1000;
+        // 【修改】闭环阶段加长 kClosedLoopPhaseExtraMs：设备按"首帧→末帧"量
+        // 阶段时长，5000ms 阶段 12 帧只能铺到 ~4550ms（设备 log 实测 4.55s）；
+        // 加长到 5100ms 后 455ms 网格 12 帧铺满 0..5005ms，跨度够 5 秒。
+        neutral_stay_time = kCloseCycleWaitTime * 1000 + kClosedLoopPhaseExtraMs;
+        work_stay_time    = kCloseCycleWaitTime * 1000 + kClosedLoopPhaseExtraMs;
         send_target_1_cmd = SDO_SEND_TARGET_1_VALUE_CMD;
         send_target_2_cmd = SDO_SEND_TARGET_2_VALUE_CMD;
         cur_fa_val_1_cmd_ = SDO_STOP_1_CMD;
@@ -613,8 +649,7 @@ void CalibrationPage::ExecuteLoopCycle() {
         loop_count++;
         qDebug() << "-------一个循环结束-------";
     }
-    qDebug() << "loop count: "<< loop_count;
-    // is_on_work_stay_time_ = false;
+
     if (is_open_running_.load()) {   // 正常完成
         emit SendOpenLoopFinished();
     }
@@ -625,7 +660,7 @@ void CalibrationPage::ExecuteLoopCycle() {
 // ------------------------------------------------------------------
 // 发送一帧开环指令
 // ------------------------------------------------------------------
-void CalibrationPage::PushOpenLoopCmd(LoopSide side,
+bool CalibrationPage::PushOpenLoopCmd(LoopSide side,
                                       const std::array<uint8_t, 8>& target_cmd,
                                       int percent, int factor)
 {
@@ -639,11 +674,21 @@ void CalibrationPage::PushOpenLoopCmd(LoopSide side,
             cur_fa_val_2_cmd_ = cmd;
         }
     }
-    // 【修改】latest_value=true：新帧覆盖队列中同 cobId 的旧帧，杜绝跨阶段补发；
+
+    if (kOpenLoopDirectSend) {
+        // 【临时方案】同步直写总线 + 失败重试。
+        // 帧不进队列 → 不会被下一阶段首帧的 latest_value 覆盖删掉，
+        // 也不会被 BeginEpoch() 清空；失败能立刻感知并重试。
+        return CanDriver::GetInstance()->SendCmdWithRetry(
+                   GetRPDOCobId(), cmd, kTailRetryCount, kTailRetryIntervalMs);
+    }
+
+    // 原逻辑：latest_value=true：新帧覆盖队列中同 cobId 的旧帧，杜绝跨阶段补发；
     //        allow_retry=false：周期刷新帧失败不回队，等下一周期即可。
     CanManager::GetInstance()->PushCommand(
         CanCmdItem(GetRPDOCobId(), cmd, false, 0x00,
                    /*latest_value=*/true, /*allow_retry=*/false));
+    return true;
 }
 
 // ------------------------------------------------------------------
@@ -662,25 +707,115 @@ bool CalibrationPage::WaitAndResend(int total_ms, LoopSide side,
 
     const auto t0       = clock::now();
     const auto deadline = t0 + std::chrono::milliseconds(total_ms);
+    const double t0_plot = CurrentPlotTime();   // 阶段起点在绘图时间轴上的位置
+
+    // 【修复】阶段时序严格按界面设定值（开环的 中位/工作位停留时间、闭环的固定 5s）：
+    //   1) 周期补发：0 / I / 2I / ...（最后一个严格小于设定时刻的网格点）
+    //   2) 尾帧（本阶段"多加的那一帧"）：在 设定时刻 - kPhaseTailGuardMs 处【同步直发】。
+    // 尾帧为什么必须直发：之前把它塞进 CanManager 队列，下一阶段的首帧以
+    //   latest_value=true 入队时会先把同 cobId 的旧帧从队列里删掉，尾帧排队期间
+    //   正好被顶掉 → 总线上每个阶段只测到 4.5s（每阶段少一帧）。
+    // 尾帧为什么必须提前（不能压在设定时刻）：设定时刻同时也是下一阶段首帧的
+    //   时刻，两帧挤在同一毫秒会让设备串口日志吞掉一帧（日志里 78ms 间隔的两帧
+    //   都能正常打印，说明能分辨的最小间隔远小于 500ms，撞车才是丢帧原因）。
+    const long long total = static_cast<long long>(total_ms);
+    if (total <= 0) {                       // 设定时间 <= 0：只发一帧
+        PushOpenLoopCmd(side, target_cmd, percent, factor);
+        std::unique_lock<std::mutex> lock(cv_mtx_);
+        cv_.wait_for(lock, std::chrono::milliseconds(kPhaseTailGuardMs), interrupted);
+        return !interrupted();
+    }
+
+    // 补发周期按模式选择：
+    //   闭环往复 → 455ms（单片机按"每 5s 阶段 12 条指令"校验，500ms 网格只有 11 条）
+    //   开环循环 → 500ms（保持原行为，按界面设定的停留时长走网格+尾帧）
+    // cur_loop_mode_ 在 worker 启动前（OnPIDMotionBtnClicked / StartLoopCycle）已写好。
+    const long long interval =
+        (cur_loop_mode_ == kClosedLoop)
+            ? static_cast<long long>(kClosedLoopResendIntervalMs)
+            : static_cast<long long>(kResendIntervalMs);
+
+    // 周期补发的最后一个网格点（严格小于设定时刻；尾帧在其之后单独直发）
+    const long long last_grid =
+        ((total - 1) / interval) * interval;
 
     long long seq = 0;
+    int sent_ok = 0, sent_fail = 0;
     while (!interrupted()) {
-        const auto next = t0 + std::chrono::milliseconds(seq * (long long)kResendIntervalMs);
-        if (next >= deadline) {
-            std::unique_lock<std::mutex> lock(cv_mtx_);
-            cv_.wait_for(lock, std::chrono::milliseconds(kPhaseTailGuardMs), interrupted);
-            break;
-        }
+        const long long offset = seq * interval;
+        if (offset > last_grid) break;
 
-        const auto now = clock::now();
+        const auto next = t0 + std::chrono::milliseconds(offset);
+        const auto now  = clock::now();
         if (next > now) {
             std::unique_lock<std::mutex> lock(cv_mtx_);
             cv_.wait_until(lock, next, interrupted);
             if (interrupted()) break;
         }
 
-        PushOpenLoopCmd(side, target_cmd, percent, factor);   // 到点发送
+        if (PushOpenLoopCmd(side, target_cmd, percent, factor)) ++sent_ok;
+        else                                                  ++sent_fail;
         ++seq;
+    }
+
+    // 尾帧时刻：设定时刻 - kPhaseTailGuardMs（5s → 4900ms，1s → 900ms）
+    long long tail_at = total - kPhaseTailGuardMs;
+    const bool need_tail = (tail_at > last_grid);   // 必须严格晚于最后一个网格帧
+    if (!need_tail) tail_at = total;                // 设定时间过短：不再单独补尾帧
+
+    bool tail_ok = false;
+    if (need_tail && !interrupted()) {
+        // 等到尾帧时刻
+        while (!interrupted()) {
+            const auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    (t0 + std::chrono::milliseconds(tail_at)) - clock::now());
+            if (remain.count() <= 0) break;
+            const long long wait_ms = (remain.count() < kPhaseTailGuardMs)
+                                          ? remain.count() : kPhaseTailGuardMs;
+            std::unique_lock<std::mutex> lock(cv_mtx_);
+            cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), interrupted);
+        }
+
+        if (!interrupted()) {
+            // 先把队列里可能残留的帧排空，避免尾帧被排在它前面的旧帧挤到后面
+            WaitCommandsDrained(kTailDrainTimeoutMs);
+            // 同步直写总线（带重试：CAN_Write 遇 TX 满会立即失败），不进队列 → 不会被删
+            const std::vector<uint8_t> cmd = SetTargetCMDValue(target_cmd, percent, factor);
+            tail_ok = CanDriver::GetInstance()->SendCmdWithRetry(
+                          GetRPDOCobId(), cmd, kTailRetryCount, kTailRetryIntervalMs);
+            ++seq;
+        }
+    }
+
+    // 等到达设定时刻再切下一阶段（尾帧已在本阶段内发出，不额外拖长阶段）
+    while (!interrupted()) {
+        const auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - clock::now());
+        if (remain.count() <= 0) break;
+        const long long wait_ms = (remain.count() < kPhaseTailGuardMs)
+                                      ? remain.count() : kPhaseTailGuardMs;
+        std::unique_lock<std::mutex> lock(cv_mtx_);
+        cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), interrupted);
+    }
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             clock::now() - t0).count();
+    qDebug() << "[WaitAndResend] side=" << static_cast<int>(side)
+             << " want=" << total_ms << "ms real=" << elapsed << "ms"
+             << " interval=" << static_cast<int>(interval) << "ms"
+             << " frames=" << seq << " ok=" << sent_ok << " fail=" << sent_fail
+             << " tail@" << (need_tail ? tail_at : -1) << "ms ok=" << tail_ok
+             << " plot=[" << QString::number(t0_plot, 'f', 2) << ","
+             << QString::number(CurrentPlotTime(), 'f', 2) << "]";
+
+    // 被提前中断时把"谁停的"打出来，便于区分是主动停止还是异常
+    if (interrupted()) {
+        qDebug() << "[WaitAndResend] 提前中断 side=" << static_cast<int>(side)
+                 << " want=" << total_ms << "ms real=" << elapsed << "ms"
+                 << " stop_requested=" << stop_requested_.load(std::memory_order_acquire)
+                 << " running=" << is_open_running_.load(std::memory_order_acquire)
+                 << " stopping=" << is_stopping_.load(std::memory_order_acquire)
+                 << " control_mode=" << control_mode_;
     }
 
     return !interrupted();
@@ -695,20 +830,33 @@ bool CalibrationPage::RunOpenLoopSide(LoopSide side, int percent,
 {
     curr_side_.store(side, std::memory_order_release);
     const char *tag = (side == kSideOne) ? "1" : "2";
-
-    // 【新增】阶段隔离：清掉队列中上一阶段未发出的 RPDO1 帧并作废其纪元。
-    // 否则 TX 满时回队的旧帧会在本阶段中途冒出来，形成命令交叉。
+    // 【修改】阶段隔离只在"换侧"时做一次：清掉上一侧残留的 RPDO1 帧并作废其纪元。
+    // 同一侧的中位/工作位/中位之间不再清队列——旧实现在每个阶段前都 BeginEpoch()，
+    // 会把 WaitAndResend() 在阶段截止时刻补发的末帧直接丢掉，导致每个阶段在
+    // 总线上少维持一个重发周期（5s 实测只有 4s）。
+    // 同 cobId 的旧帧由 latest_value=true 保证被新帧取代，不会跨阶段冒出来。
     CanManager::GetInstance()->BeginEpoch();
 
-    qDebug() << tag << " 中位停留： " << neutral_ms / 1000 << "s";
+    // 阶段名带绘图时间轴时刻，方便和波形图上的标记线一一对账：
+    // 两条标记线的间距 == 该阶段的实际指令时长
+    // 【标记时序】打标记前先把 CanManager 队列排空：保证上一阶段的全部指令
+    // 都已真正执行完，才允许标记下一阶段开始。
+    qDebug() << tag << " 中位停留： " << neutral_ms / 1000 << "s"
+             << " plot_t=" << QString::number(CurrentPlotTime(), 'f', 2);
+    WaitCommandsDrained(kTailDrainTimeoutMs);
+    emit SendPhaseMark(QString("%1侧 中位").arg(tag), CurrentPlotTime());
     if (!WaitAndResend(neutral_ms, side, target_cmd, 0, factor)) return false;
 
-    CanManager::GetInstance()->BeginEpoch();
-    qDebug() << tag << " 工作位停留： " << work_ms / 1000 << "s";
+    qDebug() << tag << " 工作位停留： " << work_ms / 1000 << "s"
+             << " plot_t=" << QString::number(CurrentPlotTime(), 'f', 2);
+    WaitCommandsDrained(kTailDrainTimeoutMs);
+    emit SendPhaseMark(QString("%1侧 工作位").arg(tag), CurrentPlotTime());
     if (!WaitAndResend(work_ms, side, target_cmd, percent, factor)) return false;
 
-    CanManager::GetInstance()->BeginEpoch();
-    qDebug() << tag << " 中位停留： " << neutral_ms / 1000 << "s";
+    qDebug() << tag << " 中位停留： " << neutral_ms / 1000 << "s"
+             << " plot_t=" << QString::number(CurrentPlotTime(), 'f', 2);
+    WaitCommandsDrained(kTailDrainTimeoutMs);
+    emit SendPhaseMark(QString("%1侧 中位").arg(tag), CurrentPlotTime());
     if (!WaitAndResend(neutral_ms, side, target_cmd, 0, factor)) return false;
 
     emit SendMarkGapAllCurves();
@@ -1709,6 +1857,13 @@ QWidget* CalibrationPage::CreateWaveformArea() {
     connect(this, &CalibrationPage::SendMarkGapAllCurves, this, [this](){
         m_wavePlot->markGapAllCurves();
     });
+    // 阶段边界标记：worker 线程 emit 时已取好绘图时间（emit 前取，避免主线程
+    // 事件排队延迟把标记整体推右），这里只负责落标记
+    connect(this, &CalibrationPage::SendPhaseMark, this, [this](QString label, double plot_t){
+        if (m_wavePlot) {
+            m_wavePlot->appendMarker(plot_t, label);
+        }
+    });
     return waveform_group_;
 }
 
@@ -1753,7 +1908,7 @@ void CalibrationPage::OnReadTpdo2Position(can_frame frame) {
     uint8_t b0 = frame.data[0];
     int valveId = static_cast<int>(b0 & 0x0F);
     uint8_t runMode = (b0 >> 4) & 0x0F;
-    
+
     if(valveId != cur_side) {
         return;
     }
@@ -1789,7 +1944,7 @@ void CalibrationPage::OnReadTpdo2Position(can_frame frame) {
     {
         std::lock_guard<std::mutex> lk(tpdo_mtx_);
         tpdo_2_info_ = info;
-    }   
+    }
 
     // std::cout << "\n==== TPDO2(0x2C0) Parse Result ====" << std::endl;
     // std::cout << "valveId      :" << tpdo_2_info_.valveId << std::endl;
@@ -1853,10 +2008,25 @@ double CalibrationPage::ComputeOpening(int side, double raw_pos) const {
 }
 
 // 位移曲线绘制
+// 读取绘图时间轴当前值（与 OnDrawStayFa 的 m_time 同源、同锁）
+double CalibrationPage::CurrentPlotTime() {
+    std::lock_guard<std::mutex> lk(m_time_mtx_);
+    // m_time 只在绘图线程每次轮询（300ms）时推进，worker 在两次轮询之间
+    // 直接取 m_time 会偏早最多 300ms，导致阶段标记不落在真实发令时刻。
+    // 这里用 m_time_（最近一次轮询的墙钟）外推到当前时刻，绘图线程停止时
+    // 不外推（m_time_ 会越来越旧，外推会飞掉）。
+    if (draw_curve_running_.load(std::memory_order_acquire)) {
+        const double dt = static_cast<double>(m_time_.msecsTo(QDateTime::currentDateTime())) / 1000.0;
+        if (dt > 0 && dt < 1.0) {
+            return m_time + dt;
+        }
+    }
+    return m_time;
+}
+
 void CalibrationPage::OnDrawStayFa() {
     DrawCurveInfo info;
     info.side = static_cast<int>(curr_side_);
-
     // 先在锁里把数据拷出来，避免长时间持锁
     {
         std::lock_guard<std::mutex> lk(tpdo_mtx_);
@@ -1876,7 +2046,7 @@ void CalibrationPage::OnDrawStayFa() {
         if(tpdo_3_info_.valid) {
             info.pwm_ratio    = tpdo_3_info_.GetPwmAbs();
             info.real_curr    = tpdo_3_info_.GetActualCurrentAbsMa();
-            info.target_curr  = tpdo_3_info_.GetTargetCurrentAbsMa();            
+            info.target_curr  = tpdo_3_info_.GetTargetCurrentAbsMa();
         }
 #endif
     }

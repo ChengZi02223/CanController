@@ -255,6 +255,14 @@ void QWavePlotWithLegendWidget::markGapAllCurves() {
     m_plot->markGapAllCurves();
 }
 
+void QWavePlotWithLegendWidget::appendMarker(double time, const QString& label) {
+    m_plot->appendMarker(time, label);
+}
+
+void QWavePlotWithLegendWidget::clearMarkers() {
+    m_plot->clearMarkers();
+}
+
 void QWavePlotWithLegendWidget::setLeftYMaxFloor(double maxClamp)
 {
     m_plot->setLeftYMaxFloor(maxClamp);

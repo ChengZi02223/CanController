@@ -27,6 +27,13 @@ struct WaveCurve
 };
 
 enum class AxisName {kLeftY, kRightY, kBottomX};
+// 阶段边界标记：在时间轴上画一条竖直虚线并标注阶段名（如"1侧 中位"），
+// 用于在图上直接读出每个阶段的起止与时长
+struct WaveMarker
+{
+    double t = 0.0;
+    QString label;
+};
 enum class AxisUnit {knone, kms, ks, kmm, kmA, kp};
 // 阀芯实时位移", "位移闭环控制偏差", "最终需求值", "PWM输出占空比
 struct AxisConfig
@@ -72,6 +79,9 @@ public:
     // 新增：重置视图到跟随最新
     void resetViewFollowLatest();
     void markGapAllCurves();
+    // 阶段边界标记：在时间 time 处画竖直虚线并标注 label
+    void appendMarker(double time, const QString& label);
+    void clearMarkers();
     void setLeftYMaxFloor(double v);
     void setRightYMaxFloor(double v);
     double leftYMaxFloor()  const { return m_leftYMaxFloor; }
@@ -79,6 +89,10 @@ public:
 
     void setOnOpening(bool opening);
     void setYAxisVisible(int side, bool visible);
+
+    // 十字准线：鼠标在绘图区内时画横竖虚线，并在对应坐标轴处显示当前数值
+    void setCrosshairEnabled(bool enable);
+    bool crosshairEnabled() const { return m_crosshairEnabled; }
 
     // 目标开度标记（开度模式下显示在左侧Y轴上/下半区的红色刻度）
     void setTargetOpening1(double v);   // 阀1目标开度：上半区
@@ -95,9 +109,15 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     // 重写鼠标滚轮事件
     void wheelEvent(QWheelEvent *event) override;
+    // 鼠标移动/离开：驱动十字准线
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
 private:
     AxisConfig m_axisCfg;
     QVector<WaveCurve> m_curves;
+    // 阶段边界标记（appendMarker 写入，drawPhaseMarkers 绘制）
+    QVector<WaveMarker> m_markers;
+    static constexpr int kMaxMarkers = 200;
     int m_maxPoints = 3000;
     double m_timeWindow = 10.0;
     bool m_autoY = true;
@@ -159,9 +179,24 @@ private:
     // 曲线绘制（含 on_opening_ 曲线过滤）
     void drawCurves(PaintCtx& ctx);
     void drawSingleCurve(PaintCtx& ctx, const WaveCurve& crv);
+    // 换侧衔接（纯显示层）：1 侧曲线末端与 2 侧曲线首端之间的采样空隙连线
+    void drawSideBridges(PaintCtx& ctx);
+    // 阶段边界标记：竖直虚线 + 顶部标签
+    void drawPhaseMarkers(PaintCtx& ctx);
     // 曲线末端实时数值标注
     void drawCurveLastValue(PaintCtx& ctx, const WaveCurve& crv);
     // 显示值：on_opening_ 模式下 2 侧开度取负（仅显示层，不改原始数据）
     double displayValue(const WaveCurve& crv, double val) const;
+
+    // ============ 十字准线 ============
+    bool m_crosshairEnabled = true;   // 总开关
+    bool m_cursorInPlot     = false;  // 鼠标是否在绘图区内
+    QPoint m_cursorPos;               // 最近一次鼠标位置
+    // 像素坐标 -> 数据值（timeToX / valueToY 的逆变换）
+    double xToTime(double x, double tViewMin, double tViewMax, double plotWidth) const;
+    double yToValue(double y, double yMin, double yMax, int plotHeight) const;
+    // 轴数值格式化：yAxis=false 走 X 轴（时间），true 走 Y 轴
+    QString formatAxisValue(double v, bool yAxis) const;
+    void drawCrosshair(PaintCtx& ctx);
 };
 #endif // QWAVEPLOTWIDGET_H

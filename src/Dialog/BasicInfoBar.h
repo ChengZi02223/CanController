@@ -42,6 +42,7 @@ public:
     QString GetBaudRate() const;
     QString GetProtocol() const;
     void InitData(BasicInfo info = BasicInfo());
+    void SetChannelCountEnabledOnly(bool enabled);
 
 signals:
     void SendTestState(TestState state);

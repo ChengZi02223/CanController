@@ -27,6 +27,8 @@ QWavePlotWidget::QWavePlotWidget(QWidget *parent)
 {
     setBackgroundRole(QPalette::Base);
     setAutoFillBackground(true);
+    // 十字准线：不需要按下鼠标也要能收到 mouseMoveEvent
+    setMouseTracking(true);
 }
 
 QVector<WaveDataPoint> QWavePlotWidget::getCurvePoints(int idx) const
@@ -159,6 +161,7 @@ void QWavePlotWidget::clearAll()
     {
         c.points.clear();
     }
+    m_markers.clear();
     update();
 // 清空数据同时重置滚动偏移、恢复自动跟随
     m_viewTimeOffset = 0.0;
@@ -396,6 +399,14 @@ void QWavePlotWidget::paintEvent(QPaintEvent *event)
 
     // 绘制曲线（只渲染 [viewMin, viewMax] 区间内的点）
     drawCurves(ctx);
+    // 换侧衔接（纯显示层）：把 1 侧曲线末端与 2 侧曲线首端之间的采样空隙连线
+    drawSideBridges(ctx);
+
+    // 阶段边界标记画在曲线之上、十字准线之下
+    // drawPhaseMarkers(ctx);
+
+    // 十字准线画在最上层，避免被曲线盖住
+    drawCrosshair(ctx);
 }
 
 // ============ paintEvent 拆分出的绘制子函数 ============
@@ -582,6 +593,54 @@ void QWavePlotWidget::drawCurves(PaintCtx& ctx)
     }
 }
 
+// 换侧衔接的最大空隙（秒）：只有 1 侧末点与 2 侧首点间隔不超过该值才连线，
+// 避免把"停止后再启动"这类长时间断开误连起来。换侧空隙来自 300ms 采样轮询，
+// 通常 < 0.6s。
+static constexpr double kSideBridgeMaxGapSec = 1.5;
+
+// ============ 换侧衔接（纯显示层，不修改任何数据点） ============
+// 1 侧最后一个采样点与 2 侧第一个采样点之间存在采样轮询造成的横向空隙，
+// 这里在绘制阶段对每对同类型曲线补一条连接线段：数据、采样管线都不动。
+void QWavePlotWidget::drawSideBridges(PaintCtx& ctx)
+{
+    QPainter& painter = *ctx.painter;
+    for (const auto& crvA : m_curves) {
+        if (crvA.side != 1 || !crvA.visible || crvA.points.isEmpty())
+            continue;
+        if (on_opening_ && crvA.type != WaveCurveType::kOpening)
+            continue;
+        for (const auto& crvB : m_curves) {
+            if (crvB.side != 2 || crvB.type != crvA.type ||
+                !crvB.visible || crvB.points.isEmpty())
+                continue;
+            if (on_opening_ && crvB.type != WaveCurveType::kOpening)
+                continue;
+
+            const WaveDataPoint& last  = crvA.points.last();
+            const WaveDataPoint& first = crvB.points.first();
+            const double gap = first.t - last.t;
+            if (gap <= 0.0 || gap > kSideBridgeMaxGapSec)
+                continue;
+            // 两端都完全在可视窗口外时不画
+            if ((last.t < ctx.viewMin && first.t < ctx.viewMin) ||
+                (last.t > ctx.viewMax && first.t > ctx.viewMax))
+                continue;
+
+            const double x0 = timeToX(last.t,  ctx.viewMin, ctx.viewMax, ctx.plotW);
+            const double x1 = timeToX(first.t, ctx.viewMin, ctx.viewMax, ctx.plotW);
+            const double y0 = crvA.useRightY
+                ? valueToY(displayValue(crvA, last.val),  m_rightYMin, m_rightYMax, ctx.plotH)
+                : valueToY(displayValue(crvA, last.val),  m_leftYMin,  m_leftYMax,  ctx.plotH);
+            const double y1 = crvB.useRightY
+                ? valueToY(displayValue(crvB, first.val), m_rightYMin, m_rightYMax, ctx.plotH)
+                : valueToY(displayValue(crvB, first.val), m_leftYMin,  m_leftYMax,  ctx.plotH);
+
+            painter.setPen(crvA.pen);
+            painter.drawLine(QPointF(x0, y0), QPointF(x1, y1));
+        }
+    }
+}
+
 void QWavePlotWidget::drawSingleCurve(PaintCtx& ctx, const WaveCurve& crv)
 {
     QPainter& painter = *ctx.painter;
@@ -677,6 +736,121 @@ double QWavePlotWidget::displayValue(const WaveCurve& crv, double val) const
 }
 
 
+// ============ 十字准线 ============
+
+void QWavePlotWidget::setCrosshairEnabled(bool enable)
+{
+    m_crosshairEnabled = enable;
+    if (!enable)
+        m_cursorInPlot = false;
+    update();
+}
+
+void QWavePlotWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    m_cursorPos = event->pos();
+    const QRect plotRect(m_marginLeft, m_marginTop,
+                         width()  - m_marginLeft - m_marginRight,
+                         height() - m_marginTop  - m_marginBottom);
+    m_cursorInPlot = m_crosshairEnabled && plotRect.contains(m_cursorPos);
+    if (m_crosshairEnabled)
+        update();               // 数据刷新也会重绘，这里只保证鼠标移动时立即跟随
+    QWidget::mouseMoveEvent(event);
+}
+
+void QWavePlotWidget::leaveEvent(QEvent *event)
+{
+    if (m_cursorInPlot) {
+        m_cursorInPlot = false;
+        update();
+    }
+    QWidget::leaveEvent(event);
+}
+
+double QWavePlotWidget::xToTime(double x, double tViewMin, double tViewMax, double plotWidth) const
+{
+    if (plotWidth <= 0)
+        return tViewMin;
+    const double rel = (x - m_marginLeft) / static_cast<double>(plotWidth);
+    return tViewMin + rel * (tViewMax - tViewMin);
+}
+
+double QWavePlotWidget::yToValue(double y, double yMin, double yMax, int plotHeight) const
+{
+    if (plotHeight <= 0)
+        return yMin;
+    const double ratio = (m_marginTop + plotHeight - y) / static_cast<double>(plotHeight);
+    return yMin + ratio * (yMax - yMin);
+}
+
+QString QWavePlotWidget::formatAxisValue(double v, bool yAxis) const
+{
+    if (!yAxis) {
+        if (m_axisCfg.bottom_x_unit == AxisUnit::kms)
+            return QString::number(static_cast<int>(v * 1000));   // ms
+        return QString::number(v, 'f', 1);                        // s
+    }
+    if (on_opening_)
+        return QString::number(std::abs(v));                      // 开度取绝对值
+    return QString::number(v, 'f', 2);
+}
+
+void QWavePlotWidget::drawCrosshair(PaintCtx& ctx)
+{
+    if (!m_crosshairEnabled || !m_cursorInPlot || ctx.plotW <= 0 || ctx.plotH <= 0)
+        return;
+
+    const int x0 = m_marginLeft;
+    const int y0 = m_marginTop;
+    const int x1 = m_marginLeft + ctx.plotW;
+    const int y1 = m_marginTop  + ctx.plotH;
+
+    const int cx = qBound(x0, m_cursorPos.x(), x1);
+    const int cy = qBound(y0, m_cursorPos.y(), y1);
+
+    QPainter& painter = *ctx.painter;
+    painter.save();
+
+    // 横竖虚线
+    painter.setPen(QPen(QColor(90, 90, 90), 1, Qt::DashLine));
+    painter.drawLine(QPointF(cx, y0), QPointF(cx, y1));
+    painter.drawLine(QPointF(x0, cy), QPointF(x1, cy));
+
+    // 数值标签：不透明小方框，压在刻度文字之上保证可读
+    const QColor bg = palette().color(QPalette::Base);
+    QFont font = painter.font();
+    font.setPointSize(8);
+    painter.setFont(font);
+
+    auto drawTag = [&](const QRectF& rect, const QString& text, int align) {
+        painter.setPen(QPen(QColor(120, 120, 120), 1));
+        painter.fillRect(rect, bg);
+        painter.drawRect(rect);
+        painter.setPen(QPen(Qt::black, 1));
+        painter.drawText(rect, align, text);
+    };
+
+    // X 轴：光标处的时间
+    const double t = xToTime(cx, ctx.viewMin, ctx.viewMax, ctx.plotW);
+    const double tagX = qBound<double>(0, cx - 28, ctx.w - 56);
+    drawTag(QRectF(tagX, y1 + 8, 56, 16), formatAxisValue(t, false), Qt::AlignCenter);
+
+    // 左 Y 轴：光标处的数值
+    if (left_y_visible_) {
+        const double v = yToValue(cy, m_leftYMin, m_leftYMax, ctx.plotH);
+        drawTag(QRectF(1, cy - 8, m_marginLeft - 9, 16),
+                formatAxisValue(v, true), Qt::AlignRight | Qt::AlignVCenter);
+    }
+    // 右 Y 轴：光标处的数值
+    if (right_y_visible_) {
+        const double v = yToValue(cy, m_rightYMin, m_rightYMax, ctx.plotH);
+        drawTag(QRectF(ctx.w - m_marginRight + 8, cy - 8, m_marginRight - 10, 16),
+                formatAxisValue(v, true), Qt::AlignLeft | Qt::AlignVCenter);
+    }
+
+    painter.restore();
+}
+
 void QWavePlotWidget::resetViewFollowLatest()
 {
     m_viewTimeOffset = 0.0;
@@ -694,6 +868,73 @@ void QWavePlotWidget::markGapAllCurves()
         }
     }
     update();
+}
+
+// ============ 阶段边界标记 ============
+void QWavePlotWidget::appendMarker(double time, const QString& label)
+{
+    WaveMarker m;
+    m.t = time;
+    m.label = label;
+    m_markers.push_back(m);
+    while (m_markers.size() > kMaxMarkers)
+    {
+        m_markers.removeFirst();
+    }
+    update();
+}
+
+void QWavePlotWidget::clearMarkers()
+{
+    m_markers.clear();
+    update();
+}
+
+void QWavePlotWidget::drawPhaseMarkers(PaintCtx& ctx)
+{
+    if (m_markers.isEmpty()) return;
+    QPainter& p = *ctx.painter;
+    const double plotW = ctx.plotW;
+    const double plotH = ctx.plotH;
+
+    p.save();
+    QPen pen(QColor(0x53, 0x4A, 0xB7));          // 紫色虚线，与曲线区分
+    pen.setStyle(Qt::DashLine);
+    pen.setWidthF(0.8);
+    p.setPen(pen);
+    QFont f = p.font();
+    f.setPointSizeF(8.5);
+    p.setFont(f);
+
+    for (const auto& mk : m_markers)
+    {
+        if (mk.t < ctx.viewMin) continue;
+        // 刚发出的标记可能比最新数据点超前不到一个轮询周期(300ms)，
+        // 允许越出 viewMax 少量并钳制在控件右缘绘制，否则会出现
+        // "阶段已发令、标记线迟迟不出来"的现象。
+        if (mk.t > ctx.viewMax + 0.4) continue;
+        double x = timeToX(mk.t, ctx.viewMin, ctx.viewMax, plotW);
+        x = qBound<double>(m_marginLeft, x, ctx.w - 1.0);
+        if (x < m_marginLeft - 0.5) continue;
+
+        // 竖直虚线贯穿绘图区
+        p.drawLine(QPointF(x, m_marginTop), QPointF(x, m_marginTop + plotH));
+
+        // 顶部标签：不透明小方框，避免被曲线/网格干扰；水平方向钳制在控件内
+        const QFontMetrics fm(f);
+        int tw = fm.horizontalAdvance(mk.label) + 8;
+        int th = fm.height() + 3;
+        int bx = static_cast<int>(x) - tw / 2;
+        bx = qBound(m_marginLeft, bx, ctx.w - m_marginRight - tw);
+        const int by = m_marginTop + 2;
+
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0xEE, 0xED, 0xFE));
+        p.drawRect(bx, by, tw, th);
+        p.setPen(QColor(0x53, 0x4A, 0xB7));
+        p.drawText(QRect(bx, by, tw, th), Qt::AlignCenter, mk.label);
+    }
+    p.restore();
 }
 
 void QWavePlotWidget::getViewTimeRange(double tLatest, double &viewMin, double &viewMax)

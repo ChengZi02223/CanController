@@ -140,7 +140,8 @@ private:
     void StopLoopCycle();
     void ExecuteLoopCycle();
     // 发送一帧开环指令：更新对应侧的 cur_fa_val_X_cmd_ 并推入 CAN
-    void PushOpenLoopCmd(LoopSide side,
+    // 返回 true 表示本帧已确认写入总线（直发模式）或已入队（队列模式）
+    bool PushOpenLoopCmd(LoopSide side,
                          const std::array<uint8_t, 8>& target_cmd,
                          int percent, int factor);
     // 边等待、边重发：total_ms 内按 resend_interval_ms_ 周期重发；
@@ -179,7 +180,12 @@ signals:
     void SendRowValue(QString value, QString idx, QString sub_idx);
     void SendCalibCurrentValue(double value);
     void SendStopReadNMTCmd();
-     void SendMarkGapAllCurves(); 
+     void SendMarkGapAllCurves();
+    // 阶段边界标记：往复/循环每个阶段（中位/工作位）开始时发出，
+    // 波形图上画竖直虚线并标注阶段名，方便在图上直接读各阶段时长。
+    // plot_t 在 worker 线程 emit 前取好（绘图时间轴当前值），
+    // 避免排队到主线程后才取时间——主线程忙时标记会整体右移零点几秒。
+    void SendPhaseMark(QString label, double plot_t);
 
 public slots:
     void SetRampRadio(int radio);
@@ -309,6 +315,8 @@ private:
     std::mutex m_time_mtx_;
     double m_time = 0.0;
     QDateTime m_time_;
+    // 读取绘图时间轴当前值（与 OnDrawStayFa 的 m_time 同源、同锁）
+    double CurrentPlotTime();
     // WavePlotTool* m_waveTool{nullptr};
     // QCPGraph* m_graphSine{nullptr};    // 正弦波 绑定左Y（流量）
     // QCPGraph* m_graphSaw{nullptr};     // 锯齿波 绑定右Y（位移）
