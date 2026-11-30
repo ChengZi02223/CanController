@@ -10,7 +10,11 @@
 #include <QDebug>
 #include <iostream>
 #include <QThread>
+#include <QCoreApplication>
+#include <QEventLoop>
 #include <mutex>
+#include <cmath>
+#include <algorithm>
 #include <map>
 #include <QIntValidator>
 #include <vector>
@@ -19,9 +23,13 @@
 // #define kCalibratScale 10
 
 // 取消闭环斜坡后的缓降兜底超时：位移一直到不了0%标定值（如反馈丢失/机械死区卡住）时强制停止
-static constexpr int kRampCloseTimeoutMs = 60 * 1000;
+static constexpr int kRampCloseTimeoutMs = 30 * 1000;
 // 判定到达0%开度的位置容差（0x6301原始位置刻度0~1000）
 static constexpr int kZeroPosTolerance = 2;
+// 到达0%后"位移不再变化"的稳定判定：连续 N 次轮询(200ms×N)位移变化 < 阈值，
+// 才认为阀芯已静止、最后一包数据已收到，避免在位移仍在变化时提前结束。
+static constexpr double kStablePosTol = 0.5;   // 位移稳定阈值(mm)
+static constexpr int kStableNeeded = 3;         // 连续稳定次数(200ms×3≈600ms)
 // 阶段"补发尾帧"相对设定时刻的提前量：尾帧落在 (设定时刻 - 本值)，
 // 与下一阶段首帧（正好落在设定时刻）空出这段时间，避免两帧挤在同一毫秒。
 static constexpr int kPhaseTailGuardMs = 100;
@@ -57,9 +65,14 @@ CalibrationPage::CalibrationPage(QWidget* parent)
     
 
     connect(this, &CalibrationPage::SendOpenLoopFinished, this, [this](){
-        if(cur_loop_mode_ == kOpenLoop) {
+        if (control_mode_ == ControlAction::kSawtooth) {
+            // 锯齿波循环正常完成：回正按钮状态并停止
+            sawtooth_wave_btn_->setChecked(false);
+            emit SendStopReadNMTCmd();
+            StopLoopCycle();
+        } else if(cur_loop_mode_ == kOpenLoop) {
             cycle_btn_->setChecked(false);
-            OnCycleBtnClicked(false);            
+            OnCycleBtnClicked(false);
         } else {
             motion_btn_->setChecked(false);
             OnPIDMotionBtnClicked(false);
@@ -101,8 +114,9 @@ void CalibrationPage::SetChannelCount(const QString& channel_count) {
 }
 
 void CalibrationPage::InitPageTimer() {
-    stay_timer_1_ = new QTimer();
-    stay_timer_2_ = new QTimer();
+    // 挂到 this：无 parent 的 QTimer 会泄漏，退出时永不析构
+    stay_timer_1_ = new QTimer(this);
+    stay_timer_2_ = new QTimer(this);
     connect(stay_timer_1_, &QTimer::timeout, this, &CalibrationPage::OnTimePushCmd);
     connect(stay_timer_2_, &QTimer::timeout, this, &CalibrationPage::OnTimePushCmd);
 
@@ -128,7 +142,16 @@ void CalibrationPage::OnTimePushCmd() {
                    /*latest_value=*/true, /*allow_retry=*/false));
 }
 
+void CalibrationPage::InvalidateTpdoInfo() {
+    std::lock_guard<std::mutex> lk(tpdo_mtx_);
+    tpdo_2_info_.valid = false;
+    tpdo_3_info_.valid = false;
+}
+
 void CalibrationPage::OpenTimer(LoopSide side) {
+    // 新检测开始前清掉上一个阀残留的 TPDO 缓存，防止开头几帧
+    // 把上一阀的结束位置画到当前阀的曲线上
+    InvalidateTpdoInfo();
     curr_side_ = side;
     switch (side) {
     case kSideOne:
@@ -470,6 +493,11 @@ void CalibrationPage::OnCycleBtnClicked(bool checked) {
         cycle_btn_->setChecked(false);
         return;
     }
+    if (checked && sawtooth_wave_btn_ && sawtooth_wave_btn_->isChecked()) {
+        sawtooth_wave_btn_->setChecked(false);
+        emit SendStopReadNMTCmd();
+        StopLoopCycle();
+    }
     cur_loop_mode_ = kOpenLoop;
     std::cout << "cycle clicked, checked:" << checked << std::endl;
     if (!checked) {
@@ -595,8 +623,27 @@ void CalibrationPage::OnCloseControl() {
     }
 }
 
+void CalibrationPage::ForceStopForExit() {
+    // 先按当前模式停掉对应的控制动作（与故障弹窗时的停止路径一致）
+    OnCloseControl();
+    // 兜底：无论上面是否命中，把所有后台活动停干净（幂等）
+    StopLoopCycle();        // 停循环线程，内部会一并停绘图线程
+    StopDrawThread();
+    CloseTimer(kSideOne);   // 停 stay 定时器 1
+    CloseTimer(kSideTwo);   // 停 stay 定时器 2，curr_side_ 置 None
+    if (ramp_close_timer_ && ramp_close_timer_->isActive()) {
+        ramp_close_timer_->stop();
+    }
+}
+
 void CalibrationPage::ExecuteLoopCycle() {
-// TODO: 
+// TODO:
+    // 锯齿波：独立时序（0→目标斜坡上升→工作位停留→0斜坡下降→中位停留，循环），
+    // 复用本线程的 is_open_running_/stop_requested_ 控制机制
+    if (control_mode_ == ControlAction::kSawtooth) {
+        ExecuteSawtoothCycle();
+        return;
+    }
     int percent_1, percent_2, cycle_count, neutral_stay_time, work_stay_time, factor;
     std::array<uint8_t, 8> send_target_1_cmd, send_target_2_cmd;
     if(cur_loop_mode_ == kOpenLoop) {
@@ -859,11 +906,44 @@ bool CalibrationPage::RunOpenLoopSide(LoopSide side, int percent,
     emit SendPhaseMark(QString("%1侧 中位").arg(tag), CurrentPlotTime());
     if (!WaitAndResend(neutral_ms, side, target_cmd, 0, factor)) return false;
 
-    emit SendMarkGapAllCurves();
+    // 给本侧曲线打 gap：同侧跨周期不连线（避免长斜线）；
+    // 换侧衔接由 QWavePlot::drawSideBridges 用短线连接（视觉连续）
+    emit SendMarkGapSideCurves(static_cast<int>(side));
 
     return true;
 }
 
+// ------------------------------------------------------------------
+// 锯齿波单侧完整时序：0% →(斜坡上升)→ 目标值(工作位停留) →(斜坡下降)→ 0%(中位停留)
+// 设备按 RPDO2 斜率限制型斜坡自动过渡，上位机只下发阶段目标值并等待。
+// ------------------------------------------------------------------
+bool CalibrationPage::RunSawtoothSide(LoopSide side, int percent, int ramp_ms,
+                                      int work_stay, int neutral_stay)
+{
+    curr_side_.store(side, std::memory_order_release);
+    const char *tag = (side == kSideOne) ? "1" : "2";
+    const std::array<uint8_t, 8> target_cmd =
+        (side == kSideOne) ? SDO_SEND_TARGET_1_VALUE_CMD : SDO_SEND_TARGET_2_VALUE_CMD;
+    CanManager::GetInstance()->BeginEpoch();
+
+    // 上升阶段：下发目标值，设备按斜坡时间从 0 升到目标；等待 斜坡时间+工作位停留
+    WaitCommandsDrained(kTailDrainTimeoutMs);
+    emit SendPhaseMark(QString("%1侧 上升").arg(tag), CurrentPlotTime());
+    qDebug() << tag << " 锯齿上升: ramp=" << ramp_ms << "ms work_stay=" << work_stay << "ms"
+             << " target=" << percent << " plot_t=" << QString::number(CurrentPlotTime(), 'f', 2);
+    if (!WaitAndResend(ramp_ms + work_stay, side, target_cmd, percent, 1)) return false;
+
+    // 下降阶段：下发 0，设备按斜坡时间从目标降到 0；等待 斜坡时间+中位停留
+    WaitCommandsDrained(kTailDrainTimeoutMs);
+    emit SendPhaseMark(QString("%1侧 下降").arg(tag), CurrentPlotTime());
+    qDebug() << tag << " 锯齿下降: ramp=" << ramp_ms << "ms neutral_stay=" << neutral_stay << "ms"
+             << " plot_t=" << QString::number(CurrentPlotTime(), 'f', 2);
+    if (!WaitAndResend(ramp_ms + neutral_stay, side, target_cmd, 0, 1)) return false;
+
+    // 锯齿波每周期都回到 0% 中位，周期之间不打 gap——同一曲线末点直连下周期
+    // 首点是 0→0 的水平线，视觉上就是连续锯齿、无间隔也无斜线
+    return true;
+}
 // Implementation for creating PID setting area
 QWidget* CalibrationPage::CreatePIDSettingArea() {
     pid_group_ = new QGroupBox("PID参数调试区", this);
@@ -974,11 +1054,8 @@ void CalibrationPage::SetPIDParamForSide(bool side_one) {
 
 
 void CalibrationPage::SetTargetOpening() {
-    if(m_wavePlot) {
-        double opening = target_edit_->text().toDouble() / 10.0;
-        m_wavePlot->setTargetOpening1(opening);
-        m_wavePlot->setTargetOpening2(opening);
-    }
+    // 开度已改为 X 轴选项（不再是 Y 轴曲线模式），无轴上目标开度标记可画。
+    // 目标开度仍通过 target_edit_ 下发控制，这里仅保留接口兼容
 }
 // 闭环阶跃
 void CalibrationPage::OnPIDStepBtnClicked(bool checked) {
@@ -987,6 +1064,11 @@ void CalibrationPage::OnPIDStepBtnClicked(bool checked) {
         // 斜坡缓降未完成，禁止其他操作
         step_btn_->setChecked(false);
         return;
+    }
+    if (checked && sawtooth_wave_btn_ && sawtooth_wave_btn_->isChecked()) {
+        sawtooth_wave_btn_->setChecked(false);
+        emit SendStopReadNMTCmd();
+        StopLoopCycle();
     }
     if (checked && ramp_btn_->isChecked()) {
         ramp_btn_->setChecked(false);
@@ -1008,7 +1090,8 @@ void CalibrationPage::OnPIDStepBtnClicked(bool checked) {
                                            : SDO_STOP_2_CMD;
     ctx.factor      = 1;
     ctx.loop_mode   = kClosedLoop;
-    ctx.need_set_pid = true;
+    // 闭环阶跃不再下发PID修改：PID仅在"保存PID参数"按钮按下时下发
+    ctx.need_set_pid = false;
 
     control_mode_ = ControlAction::kCloseStep;
     HandleControlEvent(checked, ctx);
@@ -1023,6 +1106,11 @@ void CalibrationPage::OnPIDRampBtnClicked(bool checked) {
         // 斜坡缓降未完成，禁止其他操作
         ramp_btn_->setChecked(false);
         return;
+    }
+    if (checked && sawtooth_wave_btn_ && sawtooth_wave_btn_->isChecked()) {
+        sawtooth_wave_btn_->setChecked(false);
+        emit SendStopReadNMTCmd();
+        StopLoopCycle();
     }
     if (checked && step_btn_->isChecked()) {
         step_btn_->setChecked(false);
@@ -1051,7 +1139,8 @@ ControlContext CalibrationPage::MakeRampContext() {
     ctx.close_cmd   = (ctx.side == kSideOne) ? SDO_STOP_1_CMD : SDO_STOP_2_CMD;
     ctx.factor      = 1;
     ctx.loop_mode   = kClosedLoop;
-    ctx.need_set_pid = true;
+    // 闭环斜坡不再下发PID修改：PID仅在"保存PID参数"按钮按下时下发
+    ctx.need_set_pid = false;
     // 斜率限制型斜坡（缩放比FA FA，斜坡时间），启动时只下发一次
     ctx.rpdo2_cfg_cmd = RampRadioAndTimeCMDConfig(SDO_RPDO2_SLOPE_RAMP_CMD, GetRampRadio(), (double)GetRampTime());
     PrintCmd(GetRPDO2CobId(), ctx.rpdo2_cfg_cmd, "rrrr xxx: ");
@@ -1077,6 +1166,10 @@ void CalibrationPage::StopRampResponse(bool ramp_close) {
 void CalibrationPage::StartRampClose(LoopSide side, const std::vector<uint8_t>& zero_cmd) {
     ramp_closing_.store(true);
     ramp_close_side_ = side;
+    // 重置稳定判定状态
+    ramp_close_reached_ = false;
+    ramp_close_stable_cnt_ = 0;
+    ramp_close_last_pos_ = -1.0;
     if (side == kSideOne) {
         cur_fa_val_1_cmd_ = zero_cmd;
     } else if (side == kSideTwo) {
@@ -1115,12 +1208,12 @@ void CalibrationPage::OnRampCloseCheck() {
         calib_zero = displace_table_->item(zero_row, 2)->text().toInt();
     }
 
-    int raw_pos = 0;
+    double raw_pos = 0.0;
     bool valid = false;
     {
         std::lock_guard<std::mutex> lk(tpdo_mtx_);
         valid = tpdo_2_info_.valid;
-        raw_pos = tpdo_2_info_.posMm;
+        raw_pos = tpdo_2_info_.posMm;   // 用 double 保留小数，稳定判定需要精度
     }
 
     bool reached = false;
@@ -1132,20 +1225,30 @@ void CalibrationPage::OnRampCloseCheck() {
             // 1侧：开度越大位移越大，回0%时位移减小
             reached = (raw_pos <= calib_zero + kZeroPosTolerance);
         }
-        // if(ramp_check_min_ == raw_pos) {
-        //     reached = (raw_pos <= calib_zero + kZeroPosTolerance);
-        // }
         ramp_check_min_ = raw_pos < ramp_check_min_ ? raw_pos : ramp_check_min_;
     }
 
+    // 位移稳定判定：与上次轮询的变化 < 阈值视为"不变"，连续 kStableNeeded 次才算静止。
+    // 用于到达0%后确认阀芯已停、最后一包数据已收到，避免提前结束。
+    const bool pos_stable = valid && ramp_close_last_pos_ >= 0.0 &&
+                            std::abs(raw_pos - ramp_close_last_pos_) < kStablePosTol;
+    ramp_close_last_pos_ = raw_pos;
+    if (pos_stable) ++ramp_close_stable_cnt_;
+    else            ramp_close_stable_cnt_ = 0;
+    if (reached) ramp_close_reached_ = true;
+
     const bool timeout =
-        (QDateTime::currentMSecsSinceEpoch() - ramp_close_start_ms_) >= kRampCloseTimeoutMs;
-    if (reached || timeout) {
-        if (timeout && !reached) {
+        (QDateTime::currentMSecsSinceEpoch() - ramp_close_start_ms_) >= GetRampTime();
+    // 停止条件：已到达0%误差范围 且 位移连续稳定不变；或超时兜底
+    if ((ramp_close_reached_ && ramp_close_stable_cnt_ >= kStableNeeded) || timeout) {
+        if (timeout && !ramp_close_reached_) {
             qDebug() << "RampClose: wait 0% position timeout, force stop";
         }
         FinishRampClose();
         ramp_check_min_ = 10000000;
+        ramp_close_reached_ = false;
+        ramp_close_stable_cnt_ = 0;
+        ramp_close_last_pos_ = -1.0;
     }
 }
 
@@ -1153,7 +1256,8 @@ void CalibrationPage::SetRampClosingUI(bool closing) {
     const bool enabled = !closing;
     for (auto btn : {control_1_btn_, control_2_btn_, control_cur_1_btn_,
                      control_cur_2_btn_, cycle_btn_, side_btn_,
-                     step_btn_, ramp_btn_, motion_btn_, save_pid_btn_}) {
+                     step_btn_, ramp_btn_, motion_btn_, save_pid_btn_,
+                     sawtooth_wave_btn_}) {
         if (btn) btn->setEnabled(enabled);
     }
     if (displace_table_) {
@@ -1166,6 +1270,11 @@ void CalibrationPage::OnPIDMotionBtnClicked(bool checked) {
         motion_btn_->setChecked(false);
         return;
     }
+    if (checked && sawtooth_wave_btn_ && sawtooth_wave_btn_->isChecked()) {
+        sawtooth_wave_btn_->setChecked(false);
+        emit SendStopReadNMTCmd();
+        StopLoopCycle();
+    }
     cur_loop_mode_ = kClosedLoop;
     std::cout << "close cycle clicked, checked:" << checked << std::endl;
     if (!checked) {
@@ -1173,11 +1282,8 @@ void CalibrationPage::OnPIDMotionBtnClicked(bool checked) {
         emit SendStopReadNMTCmd();
         StopLoopCycle();
         return;
-    } else {
-        // CAN_MGR_PUSH_CMD(GetSDOCobId(), SDO_RAMP_MODE_CMD);
-        SetPIDParam();
     }
-
+    // 往复运动不再下发PID修改：PID仅在"保存PID参数"按钮按下时下发
     auto ramp_time_cmd = RampRadioAndTimeCMDConfig(SDO_RPDO2_RAMP_TIME_CMD, GetRampRadio(), 5000);
     CAN_MGR_PUSH_CMD(GetRPDO2CobId(), ramp_time_cmd);
     
@@ -1203,6 +1309,7 @@ int CalibrationPage::GetRampTime() const {
 }
 
 void CalibrationPage::OnPIDSaveBtnClicked() {
+    SetPIDParam();
     QString p_sub_idx = IsOnSideControl1() ? "0x02" : "0x06";
     QString i_sub_idx = IsOnSideControl1() ? "0x03" : "0x07";
     QString d_sub_idx = IsOnSideControl1() ? "0x04" : "0x08";
@@ -1315,7 +1422,7 @@ QWidget* CalibrationPage::CreateDisplacementArea() {
     main_layout->addLayout(sub_layout);
 
     range_slider_ = new QRangeSlider(this);
-    range_slider_->SetRange(0, 1500);   // 目标值刻度0~1500，50%对应750，加/减1步进1
+    range_slider_->SetRange(0, 1250);   // 目标值刻度0~1250，1250对应125%，加/减1步进1
     main_layout->addWidget(range_slider_);
 
     connect(range_slider_, &QRangeSlider::valueChanged, [=](int value){
@@ -1324,8 +1431,10 @@ QWidget* CalibrationPage::CreateDisplacementArea() {
         }
 
         displace_target_edit_->setText(QString::number(value));
-        // auto selected_calib_item = displace_table_->item(select_calib_, 2);
-        // selected_calib_item->setText(QString::number(value));
+        if(select_calib_ != 5) {
+            auto selected_calib_item = displace_table_->item(select_calib_, 0);
+            selected_calib_item->setText(QString::number(value));
+        }
         // 闭环标定：直接下发0~1000目标值（模式0x21/0x22），滑块/加号动1对应目标值动1
         if(select_calib_ < 6) {
             cur_fa_val_1_cmd_ = SetTargetCMDValue(SDO_CALIB_TARGET_1_VALUE_CMD, value, 1);
@@ -1378,16 +1487,21 @@ void CalibrationPage::OnCalibButtonClicked(int row, int column) {
             // 闭环标定流程：先配置PID参数，再下发RPDO2斜坡类型（不带斜坡时间），
             // 然后周期下发RPDO1目标值（模式0x21/0x22，目标值跟随滑块改变）
             CAN_MGR_PUSH_CMD(NMT_COB_ID, NMT_READ_VALUE_CMD);
-            SetPIDParamForSide(row < 6);
-            CAN_MGR_PUSH_CMD(GetRPDO2CobId(), SDO_RPDO2_RAMP_TYPE_CMD);
-            int value = GetCalibratValue(row) * 10;   // 50%对应500
-            if (row < 6) {
-                cur_fa_val_1_cmd_ = SetTargetCMDValue(SDO_CALIB_TARGET_1_VALUE_CMD, value, 1);
+            if(row != 5) {
+                SetPIDParamForSide(row < 6);
+                CAN_MGR_PUSH_CMD(GetRPDO2CobId(), SDO_RPDO2_RAMP_TYPE_CMD);
+                int value = GetCalibratValue(row) * 10;   // 50%对应500
+                if (row < 6) {
+                    cur_fa_val_1_cmd_ = SetTargetCMDValue(SDO_CALIB_TARGET_1_VALUE_CMD, value, 1);
+                } else {
+                    cur_fa_val_2_cmd_ = SetTargetCMDValue(SDO_CALIB_TARGET_2_VALUE_CMD, value, 1);
+                }
+                LoopSide side = row < 6 ? kSideOne : kSideTwo;
+                OpenTimer(side);                
             } else {
-                cur_fa_val_2_cmd_ = SetTargetCMDValue(SDO_CALIB_TARGET_2_VALUE_CMD, value, 1);
+                InvalidateTpdoInfo();
+                curr_side_ = kSideOne;
             }
-            LoopSide side = row < 6 ? kSideOne : kSideTwo;
-            OpenTimer(side);
             StartDrawThread();
         } else {
             // 结束标定
@@ -1612,10 +1726,10 @@ QWidget* CalibrationPage::CreateSignalResponseArea() {
     stop_time_edit_->setAlignment(Qt::AlignCenter);
 
     auto mode_select_label = new QLabel("模式选择:");
-    auto mode_select_combo = new QComboBox();
-    mode_select_combo->setFixedHeight(30);
-    // mode_select_combo->setMinimumWidth(300);
-    mode_select_combo->addItems({"1侧曲线运动", "2侧曲线运动", "双侧曲线运动"});
+    mode_select_combo_ = new QComboBox();
+    mode_select_combo_->setFixedHeight(30);
+    // mode_select_combo_->setMinimumWidth(300);
+    mode_select_combo_->addItems({"1侧曲线运动", "2侧曲线运动", "双侧曲线运动"});
 
     auto grid_layout = new QGridLayout();
 
@@ -1641,9 +1755,11 @@ QWidget* CalibrationPage::CreateSignalResponseArea() {
     sawtooth_wave_btn->setMinimumWidth(150);
     sawtooth_wave_btn->setObjectName("WaveBtn");
     sawtooth_wave_btn->setFixedHeight(30);
+    sawtooth_wave_btn->setCheckable(true);
+    sawtooth_wave_btn_ = sawtooth_wave_btn;
 
     button_layout->addWidget(mode_select_label);
-    button_layout->addWidget(mode_select_combo);
+    button_layout->addWidget(mode_select_combo_);
     button_layout->addStretch();
     button_layout->addWidget(sine_wave_btn);
     button_layout->addWidget(sawtooth_wave_btn);
@@ -1653,7 +1769,7 @@ QWidget* CalibrationPage::CreateSignalResponseArea() {
 
     connect(sine_wave_btn, &QPushButton::clicked, this, &CalibrationPage::OnSineWaveBtnClicked);
     connect(sawtooth_wave_btn, &QPushButton::clicked, this, &CalibrationPage::OnSawtoothWaveBtnClicked);
-    connect(mode_select_combo, &QComboBox::currentTextChanged, this, [=](const QString &text){
+    connect(mode_select_combo_, &QComboBox::currentTextChanged, this, [=](const QString &text){
         sine_wave_btn->setEnabled(text == "双侧曲线运动");
     });
 
@@ -1664,14 +1780,84 @@ void CalibrationPage::OnSineWaveBtnClicked() {
     // Implementation for sine wave button click
 }
 
-void CalibrationPage::OnSawtoothWaveBtnClicked() {
-    // Implementation for sawtooth wave button click
-#ifdef ON_TEST_MODE
-    CanManager::GetInstance()->OnStartReciveTest();
-#endif
+void CalibrationPage::OnSawtoothWaveBtnClicked(bool checked) {
+    qDebug() << "OnSawtoothWaveBtnClicked: " << checked;
+    if (IsRampClosing()) {
+        // 斜坡缓降未完成，禁止其他操作
+        sawtooth_wave_btn_->setChecked(false);
+        return;
+    }
+    cur_loop_mode_ = kClosedLoop;
+    if (!checked) {
+        // 停止：仿照往复运动停止
+        emit SendStopReadNMTCmd();
+        StopLoopCycle();
+        return;
+    }
+
+    // 与 PID 调试区按钮互斥：启动锯齿波时取消阶跃/斜坡/往复
+    if (step_btn_->isChecked()) { step_btn_->setChecked(false); OnPIDStepBtnClicked(false); }
+    if (ramp_btn_->isChecked()) { ramp_btn_->setChecked(false); StopRampResponse(false); }
+    if (motion_btn_->isChecked()) { motion_btn_->setChecked(false); emit SendStopReadNMTCmd(); StopLoopCycle(); }
+
+    // 仿照闭环斜坡响应：配置 RPDO2 斜率限制型斜坡，斜坡时间取信号区 up_time_edit_
+    const int ramp_ms = qBound(0, up_time_edit_->text().toInt(), kMaxStayTimeMs);
+    auto ramp_cfg = RampRadioAndTimeCMDConfig(SDO_RPDO2_SLOPE_RAMP_CMD, GetRampRadio(), (double)ramp_ms);
+    CAN_MGR_PUSH_CMD(GetRPDO2CobId(), ramp_cfg);
+
+    control_mode_ = ControlAction::kSawtooth;
+    SetTargetOpening();
+    StartLoopCycle();
 }
 
-static const QStringList y_axis_labels = {"阀芯实时位移", "位移闭环控制偏差", "最终需求值", "PWM输出占空比", "电磁铁实际电流", "电磁铁目标电流", "开度"};
+// ------------------------------------------------------------------
+// 锯齿波周期执行：按"循环次数/目标值/斜坡时间/工作位停留/中位停留"
+// 在 0% 与目标值之间往复斜坡。一个周期 = 上升(ramp)+工作位停留 +
+// 下降(ramp)+中位停留。模式选择决定执行侧(1侧/2侧/双侧)。
+// ------------------------------------------------------------------
+void CalibrationPage::ExecuteSawtoothCycle() {
+    // 读取参数（钳到合法范围）
+    const int cycle_count   = qBound(1, cycle_signal_count_edit_->text().toInt(), 1000);
+    const int target_percent= qBound(0, signal_target_value_edit_->text().toInt(), kMaxStayTimeMs);
+    const int ramp_ms       = qBound(0, up_time_edit_->text().toInt(), kMaxStayTimeMs);
+    const int work_stay     = qBound(0, down_time_edit_->text().toInt(), kMaxStayTimeMs);
+    const int neutral_stay  = qBound(0, stop_time_edit_->text().toInt(), kMaxStayTimeMs);
+    // 模式选择：1侧 / 2侧 / 双侧
+    const QString mode_text = mode_select_combo_ ? mode_select_combo_->currentText() : "1侧曲线运动";
+    const bool do_side1 = (mode_text != "2侧曲线运动");
+    const bool do_side2 = (mode_text != "1侧曲线运动");
+
+    // 斜坡配置（启动时下发一次）
+    auto ramp_cfg = RampRadioAndTimeCMDConfig(SDO_RPDO2_SLOPE_RAMP_CMD, GetRampRadio(), (double)ramp_ms);
+    CAN_MGR_PUSH_CMD(GetRPDO2CobId(), ramp_cfg);
+
+    CAN_MGR_PUSH_CMD(NMT_COB_ID, NMT_READ_VALUE_CMD);
+    WaitCommandsDrained();
+    if (!draw_curve_running_.load()) {
+        StartDrawThread();
+    }
+
+    int loop_count = 0;
+    while (is_open_running_.load() && loop_count < cycle_count) {
+        if (stop_requested_.load()) break;
+
+        if (do_side1) {
+            if (!RunSawtoothSide(kSideOne, target_percent, ramp_ms, work_stay, neutral_stay)) break;
+        }
+        if (stop_requested_.load()) break;
+        if (do_side2) {
+            if (!RunSawtoothSide(kSideTwo, target_percent, ramp_ms, work_stay, neutral_stay)) break;
+        }
+        ++loop_count;
+        qDebug() << "-------锯齿波一个循环结束-------";
+    }
+
+    if (is_open_running_.load()) {
+        emit SendOpenLoopFinished();
+    }
+}
+
+static const QStringList y_axis_labels = {"阀芯实时位移", "位移闭环控制偏差", "最终需求值", "PWM输出占空比", "电磁铁实际电流", "电磁铁目标电流"};
 static const QMap<QString, AxisUnit> axis_label_unit_map = {
     {"阀芯实时位移", AxisUnit::kmm},
     {"位移闭环控制偏差", AxisUnit::kmm},
@@ -1679,7 +1865,6 @@ static const QMap<QString, AxisUnit> axis_label_unit_map = {
     {"PWM输出占空比", AxisUnit::kp},
     {"电磁铁实际电流", AxisUnit::kmA},
     {"电磁铁目标电流", AxisUnit::kmA},
-    {"开度", AxisUnit::kp}
 };
 
     QString name;
@@ -1732,6 +1917,23 @@ inline AxisUnit GetAxisUnit(const QString &label) {
     return AxisUnit::knone;
 }
 
+// 各纵轴类型的 Y 轴量程下限（floor）。Y 轴范围 = max(可见数据最大值, floor)，
+// floor 只增不减（棘轮），若切换轴类型时不重置，PWM（原始计数0~10000）的
+// floor=10000 会残留，把位移/电流等小量程曲线压成贴底的扁线，看起来像没画。
+// 故每类轴给一个合适量程，切换时重置；数据超量程时自动向上扩展。
+static const QMap<QString, double> axis_label_y_floor_map = {
+    {"阀芯实时位移", 170.0},      // 0x6301 全量程 170mm
+    {"位移闭环控制偏差", 50.0},   // 闭环偏差通常较小，超范围自动扩展
+    {"最终需求值", 170.0},
+    {"PWM输出占空比", 10000.0},   // 0x2014 原始计数 0~10000
+    {"电磁铁实际电流", 2000.0},   // 典型工作电流 mA，超范围自动扩展
+    {"电磁铁目标电流", 2000.0},
+};
+
+inline double GetYAxisFloor(const QString &label) {
+    return axis_label_y_floor_map.contains(label) ? axis_label_y_floor_map[label] : 100.0;
+}
+
 inline WaveCurveType GetWaveCurveType(const QString &label) {
     return static_cast<WaveCurveType>(y_axis_labels.indexOf(label));
 }
@@ -1753,7 +1955,9 @@ QWidget* CalibrationPage::CreateWaveformArea() {
     right_agix_combo->setCurrentIndex(0);
     auto bottom_agix_label = new QLabel("底轴:");
     auto bottom_agix_combo = new QComboBox();
-    bottom_agix_combo->addItems({"时间(s)", "时间(ms)"});
+    // X轴选项：时间(s)/时间(ms)/实时位移(mm)/实际电流(mA)。
+    // "开度"选项已隐藏（代码能力保留 setXAxisOpening，需要时可直接加回）
+    bottom_agix_combo->addItems({"时间(s)", "时间(ms)", "实时位移(mm)", "实际电流(mA)"});
 
     auto clear_btn = new QPushButton("清除");
 
@@ -1831,31 +2035,49 @@ QWidget* CalibrationPage::CreateWaveformArea() {
     connect(this, &CalibrationPage::SendDrawStayFaInfo, this, CalibrationPage::DrawStay);
     connect(clear_btn, &QPushButton::clicked, [this] (){
         m_wavePlot->clearAll();
-        m_time_ = QDateTime::currentDateTime();
-        m_time = 0.0;
+        // 不在此处设 m_time_ 为当前时间——否则清除到下次启动绘图之间的空闲间隔
+        // 会被 OnDrawStayFa 计入 m_time。改为设标志，等绘图线程真正开始计时首帧再重置
+        {
+            std::lock_guard<std::mutex> lk(m_time_mtx_);
+            m_time_need_reset_ = true;
+        }
     });
     connect(left_agix_combo, &QComboBox::currentTextChanged, this, [=](const QString &text){
         m_wavePlot->updateAxis(AxisName::kLeftY, text, GetAxisUnit(text));
         m_wavePlot->showCurveType(false, GetWaveCurveType(text));
-        auto is_on_opening = (text == "开度");
-        m_wavePlot->setYAxisVisible(2, !is_on_opening);
-        m_wavePlot->setOnOpening(is_on_opening);
-        right_agix_combo->setDisabled(is_on_opening);
+        // 切换轴类型时重置 Y 轴量程下限，防止上一类型（如 PWM 的 10000）
+        // 残留把小量程曲线压扁
+        m_wavePlot->setLeftYMaxFloor(GetYAxisFloor(text));
     });
     connect(right_agix_combo, &QComboBox::currentTextChanged, this, [=](const QString &text){
         m_wavePlot->updateAxis(AxisName::kRightY, text, GetAxisUnit(text));
         m_wavePlot->showCurveType(true, GetWaveCurveType(text));
-        auto is_on_opening = (text == "开度");
-        m_wavePlot->setYAxisVisible(1, !is_on_opening);
-        m_wavePlot->setOnOpening(is_on_opening);
-        left_agix_combo->setDisabled(is_on_opening);
+        m_wavePlot->setRightYMaxFloor(GetYAxisFloor(text));
     });
+    // 下拉框构造期 setCurrentIndex 不触发 currentTextChanged，手动补发一次，
+    // 让初始轴类型（左PWM/右位移）的曲线可见性与 Y 轴量程下限正确生效
+    emit left_agix_combo->currentTextChanged(left_agix_combo->currentText());
+    emit right_agix_combo->currentTextChanged(right_agix_combo->currentText());
     connect(bottom_agix_combo, static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, [=](int index){
-        AxisUnit uint = index == 0? AxisUnit::ks : AxisUnit::kms;
-        m_wavePlot->updateAxis(AxisName::kBottomX, QString("时间"), uint);
+        if (index == 2) {
+            // X轴=实时位移：横坐标为各点采样时刻的实时位移(0~170mm)
+            m_wavePlot->updateAxis(AxisName::kBottomX, QStringLiteral("实时位移"), AxisUnit::kmm);
+            m_wavePlot->setXAxisMode(XAxisMode::kDisp);
+        } else if (index == 3) {
+            // X轴=实际电流：横坐标为各点采样时刻的实际电流(mA)，视野自适应
+            m_wavePlot->updateAxis(AxisName::kBottomX, QStringLiteral("实际电流"), AxisUnit::kmA);
+            m_wavePlot->setXAxisMode(XAxisMode::kCurr);
+        } else {
+            AxisUnit uint = index == 0? AxisUnit::ks : AxisUnit::kms;
+            m_wavePlot->updateAxis(AxisName::kBottomX, QString("时间"), uint);
+            m_wavePlot->setXAxisMode(XAxisMode::kTime);
+        }
     });
     connect(this, &CalibrationPage::SendMarkGapAllCurves, this, [this](){
         m_wavePlot->markGapAllCurves();
+    });
+    connect(this, &CalibrationPage::SendMarkGapSideCurves, this, [this](int side){
+        m_wavePlot->markGapSide(side);
     });
     // 阶段边界标记：worker 线程 emit 时已取好绘图时间（emit 前取，避免主线程
     // 事件排队延迟把标记整体推右），这里只负责落标记
@@ -1868,11 +2090,14 @@ QWidget* CalibrationPage::CreateWaveformArea() {
 }
 
 void CalibrationPage::StartDrawThread() {
+    // 开启新数据段：必须在 early return 之前执行——即使绘图线程已在运行
+    // （上一个动作未停就启动新动作），也要开新段，否则新旧数据连在一起，
+    // 看起来就是接着上一次结束的位移画。旧段数据保留照常显示
+    if (m_wavePlot) {
+        m_wavePlot->beginNewSession();
+    }
     if(draw_curve_thread_ != nullptr){
         return; //已经启动，防止重复创建
-    }
-    if (m_wavePlot) {
-        m_wavePlot->markGapAllCurves();
     }
     draw_curve_running_.store(true);
     draw_curve_thread_ = QThread::create([this](){
@@ -1893,6 +2118,15 @@ void CalibrationPage::StopDrawThread() {
     draw_curve_thread_->wait();
     delete draw_curve_thread_;
     draw_curve_thread_ = nullptr;
+
+    // 排空残留的 SendDrawStayFaInfo 信号：OnDrawStayFa 在绘图线程里 emit
+    // (queued connection 到主线程 DrawStay)，线程退出后已 emit 但未处理的
+    // 信号仍在主线程事件队列里。若不先排空，markGapAllCurves 会打在残留帧
+    // 之前，残留帧落在 gap 之后成为"gap 后的新点"，与下一轮新点连成线，
+    // 看起来就是"从上次结束位置接着画"。排空后再打 gap，确保 gap 落在
+    // 上一轮真正最后一帧之后。
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents |
+                                    QEventLoop::ExcludeSocketNotifiers);
 
     if (m_wavePlot) {
         m_wavePlot->markGapAllCurves();
@@ -2027,18 +2261,15 @@ double CalibrationPage::CurrentPlotTime() {
 void CalibrationPage::OnDrawStayFa() {
     DrawCurveInfo info;
     info.side = static_cast<int>(curr_side_);
+    // 当前侧位置数据是否有效：切换控制侧后、当前阀首帧 TPDO2 未到前为 false。
+    // ON_TEST_MODE 下数据同样来自 TPDO 解析（CanManager 日志回放线程提供真机记录），
+    // 因此不再区分模式，统一走下面的解析数据路径
+    bool has_pos = false;
     // 先在锁里把数据拷出来，避免长时间持锁
     {
         std::lock_guard<std::mutex> lk(tpdo_mtx_);
-#ifdef ON_TEST_MODE
-        info.pos_mm = fmod(m_time*10,10);
-        info.deviation = fmod(m_time*10,20);
-        info.demand_value = fmod(m_time*10,30);
-        info.pwm_ratio = fmod(m_time*10,40);
-        info.real_curr = fmod(m_time*10,50);
-        info.target_curr = fmod(m_time*10,60);
-#else
-        if (tpdo_2_info_.valid) {
+        has_pos = tpdo_2_info_.valid;
+        if (has_pos) {
             info.pos_mm       = tpdo_2_info_.posMm;
             info.deviation    = tpdo_2_info_.deviationMm;
             info.demand_value = tpdo_2_info_.demandValueMm;
@@ -2048,17 +2279,30 @@ void CalibrationPage::OnDrawStayFa() {
             info.real_curr    = tpdo_3_info_.GetActualCurrentAbsMa();
             info.target_curr  = tpdo_3_info_.GetTargetCurrentAbsMa();
         }
-#endif
     }
 
     // 时间累计
     {
         std::lock_guard<std::mutex> lk(m_time_mtx_);
         const auto now = QDateTime::currentDateTime();
+        // 清除后首帧：以当前时刻为基准，m_time 归零，diss=0 → 第一帧时间戳为 0
+        if (m_time_need_reset_) {
+            m_time_need_reset_ = false;
+            m_time_ = now;
+            m_time = 0.0;
+        }
         const int diss = m_time_.msecsTo(now);
         m_time += static_cast<double>(diss) / 1000.0;
         info.time = m_time;
         m_time_ = now;
+    }
+
+    // 真实模式下当前阀的位置数据无效（刚切换控制侧、上一阀的残留缓存
+    // 已失效、新阀首帧未到）：不发帧不画点，时间照常推进，等有效帧
+    // 到来再继续画。否则会把残留值/0 画到当前阀的曲线上，看起来就是
+    // "从上次的结束位置开始"
+    if (!has_pos) {
+        return;
     }
 
     emit SendDrawStayFaInfo(info);
@@ -2070,6 +2314,18 @@ void CalibrationPage::DrawStay(const DrawCurveInfo &info) {
     if(control_side != 1 && control_side != 2) {
         return;
     }
+    // 先告知绘图组件本帧的开度/实时位移/实际电流，之后追加的数据点会带上
+    // 这三个参考值(xref/xrefDisp/xrefCurr)，供 X轴=开度/实时位移/实际电流
+    // 模式作横坐标；
+    // 同时写入全局唯一的"开度"曲线（1侧存正值、2侧存负值，仅数据记录，
+    // 可通过图例勾选查看；注意：导出数据时2侧为负值）
+    double opening = ComputeOpening(control_side, info.pos_mm);
+    m_wavePlot->setSideRefValues(control_side, opening, info.pos_mm, info.real_curr);
+    if (control_side == 2) {
+        opening = -opening;
+    }
+    m_wavePlot->appendDataByType(WaveCurveType::kOpening, info.time, opening);
+
     m_wavePlot->appendData(control_side, WaveCurveType::kRealDisp, info.time, info.pos_mm);
     m_wavePlot->appendData(control_side, WaveCurveType::kCloseLoopErr, info.time, info.deviation);
     m_wavePlot->appendData(control_side, WaveCurveType::kDemandVal, info.time, info.demand_value);
@@ -2077,17 +2333,8 @@ void CalibrationPage::DrawStay(const DrawCurveInfo &info) {
     m_wavePlot->appendData(control_side, WaveCurveType::kRealCurrent, info.time, info.real_curr);
     m_wavePlot->appendData(control_side, WaveCurveType::kTargetCurrent, info.time, info.target_curr);
 
-    // 开度：全局唯一一条"开度"曲线，两侧数据都写入该曲线。
-    // 1侧存正值(中线上方)、2侧存负值(中线下方)；开度模式下数值标注显示绝对值，
-    // 注意：导出数据时2侧为负值
-    double opening = ComputeOpening(control_side, info.pos_mm);
-    if (control_side == 2) {
-        opening = -opening;
-    }
-    m_wavePlot->appendDataByType(WaveCurveType::kOpening, info.time, opening);
-
     if(on_calibrat_) {
-        actual_value_edit_->setText(QString::number(info.pos_mm));
+        actual_value_edit_->setText(QString::number(info.pos_mm, 'f', 2));
         // 位移标定值实时记录当前实际位置（0x6301原始刻度0~1000），
         // 取消闭环斜坡时用0%行的该值判断是否到位
         // int raw_pos = 0;
@@ -2096,9 +2343,12 @@ void CalibrationPage::DrawStay(const DrawCurveInfo &info) {
         //     raw_pos = tpdo_2_info_.rawPosition;
 
         // }
-        auto calib_pos_item = displace_table_->item(select_calib_, 0);
-        if(calib_pos_item) {
-            calib_pos_item->setText(QString::number(info.pos_mm));
+        // qDebug() << "curren calibration row:" << select_calib_ << "actual pos:" << info.pos_mm;
+        if(select_calib_ == 5){
+            auto calib_pos_item = displace_table_->item(select_calib_, 0);
+            if(calib_pos_item) {
+                calib_pos_item->setText(QString::number((int)info.pos_mm));
+            }
         }
     }
 }

@@ -13,6 +13,7 @@
 #include <QStringList>
 #include <QDebug>
 #include <iostream>
+#include <QCloseEvent>
 
 CanController::CanController(QWidget* parent)
     : QWidget(parent) {
@@ -28,6 +29,20 @@ CanController::CanController(QWidget* parent)
 }
 
 CanController::~CanController() {}
+
+void CanController::closeEvent(QCloseEvent* event) {
+    // 优雅退出：此前后台线程（CAN 收发 std::thread、循环/绘图线程）从不在
+    // 退出时停止——CanManager 单例被泄漏，Stop() 永远不会被调用，main() 返回
+    // 后静态销毁阶段线程仍在运行，控制台报
+    // "QBasicTimer::start: QBasicTimer can only be used with threads started
+    //  with QThread" 等告警。现在趁 QApplication/事件循环还在时全部停掉。
+    emit SendCloseControl();                     // 按当前模式停对应控制动作
+    if (calibration_page_) {
+        calibration_page_->ForceStopForExit();   // 兜底停循环/绘图线程与定时器
+    }
+    CanManager::GetInstance()->Stop();           // 停 CAN 收发线程（join）
+    event->accept();
+}
 
 void CanController::InitWindow() {
     main_layout_ = new QVBoxLayout(this);

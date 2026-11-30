@@ -1,6 +1,11 @@
 #include "CanManager.h"
 #include "Utils.h"
 #include "can_cmd.h"
+#include <QFile>
+#include <QTextStream>
+#include <QCoreApplication>
+#include <cstring>
+#include <iostream>
 
 #define HeartTimeOut 2000
 #define CmdCheckTimeOut 2000
@@ -368,32 +373,132 @@ void CanManager::SenderLoop() {
     }
 }
 
-static int text_index_ = 0;
 #ifdef ON_TEST_MODE
-void CanManager::OnStartReciveTest() {
-    onTestMode_ = true;
+
+// ==================== CAN 日志回放（ON_TEST_MODE 测试线程） ====================
+// 读取单片机上传的数据记录（CAN 分析工具导出的 TAB 分隔 TXT），按记录里的
+// 原始时间间隔把帧重新注入接收路径（ReceiverLoop -> ReceiveFrame ->
+// ProcessFrame），模拟真实测试环境：
+//   0x740 心跳 / 0x1C0 TPDO1 / 0x2C0 TPDO2 位移 / 0x3C0 TPDO3 电流 ...
+// 回放到日志末尾后自动从头循环，持续提供"在线设备"般的输入。
+// 日志文件查找顺序：
+//   1. exe 同目录 can_replay_log.txt（现场可直接替换文件内容）
+//   2. 开发机固定路径（20261121 现场实测记录）
+namespace {
+struct ReplayFrame {
+    long long t_ms;        // 相对首帧的毫秒偏移
+    uint32_t  id;
+    uint8_t   dlc;
+    uint8_t   data[8];
+};
+
+// "HH:MM:SS.zzz" -> 当天毫秒数
+bool ParseLogTimeMs(const QString& s, long long* out) {
+    const QStringList parts = s.split(':');
+    if (parts.size() != 3) return false;
+    bool ok = false;
+    const long long h = parts[0].toLongLong(&ok);
+    if (!ok) return false;
+    const long long m = parts[1].toLongLong(&ok);
+    if (!ok) return false;
+    const QStringList sec = parts[2].split('.');
+    const long long sec_part = sec[0].toLongLong(&ok);
+    if (!ok) return false;
+    long long ms_part = 0;
+    if (sec.size() > 1) ms_part = sec[1].left(3).toLongLong();
+    *out = ((h * 60 + m) * 60 + sec_part) * 1000 + ms_part;
+    return true;
 }
-#endif
+
+std::vector<ReplayFrame> LoadReplayLog() {
+    const QStringList candidates = {
+        QCoreApplication::applicationDirPath() + "/can_replay_log.txt",
+        QStringLiteral("D:/Desktop/yc/PartTimeJobs/Windows/CanController_Docs/20261121_130931_can_log.txt"),
+    };
+    for (const QString& path : candidates) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) continue;
+        std::vector<ReplayFrame> frames;
+        long long first_ms = -1;
+        QTextStream in(&file);
+        while (!in.atEnd()) {
+            const QString line = in.readLine().trimmed();
+            if (line.isEmpty()) continue;
+            // 格式：Time \t ID(Hex) \t DLC \t Data... \t Type（首行表头解析失败自动跳过）
+            const QStringList f = line.split('\t');
+            if (f.size() < 4) continue;
+            long long ms = 0;
+            if (!ParseLogTimeMs(f[0], &ms)) continue;
+            bool ok = false;
+            const uint32_t id = f[1].toUInt(&ok, 16);
+            if (!ok) continue;
+            const int dlc = f[2].toInt();
+            if (dlc < 0 || dlc > 8) continue;
+            ReplayFrame rf{};
+            if (first_ms < 0) first_ms = ms;
+            rf.t_ms = ms - first_ms;
+            rf.id   = id;
+            rf.dlc  = static_cast<uint8_t>(dlc);
+            const QStringList bytes = f[3].split(' ', QString::SkipEmptyParts);
+            for (int i = 0; i < dlc && i < bytes.size(); ++i) {
+                rf.data[i] = static_cast<uint8_t>(bytes[i].toUInt(nullptr, 16) & 0xFF);
+            }
+            frames.push_back(rf);
+        }
+        if (!frames.empty()) {
+            std::cout << "[CAN-Replay] loaded " << frames.size() << " frames from "
+                      << path.toStdString() << ", duration "
+                      << frames.back().t_ms / 1000.0 << "s" << std::endl;
+            return frames;
+        }
+    }
+    std::cout << "[CAN-Replay] no replay log found!" << std::endl;
+    return {};
+}
+} // namespace
+
+void CanManager::OnStartReciveTest() {
+    onTestMode_ = true;   // 兼容保留：回放不再依赖该开关，启动即回放
+}
+#endif // ON_TEST_MODE
 
 bool CanManager::ReceiveFrame(can_frame &frame) {
 #ifndef ON_TEST_MODE
     return CanDriver::GetInstance()->receive(frame, 100);
 #else
-    if(!onTestMode_){
+    // ===== ON_TEST_MODE：日志回放（运行在接收线程内，单线程访问静态状态）=====
+    // 不再需要手动触发 OnStartReciveTest：启动即回放，心跳/TPDO 与真机一致。
+    static std::vector<ReplayFrame> s_frames;
+    static size_t    s_idx       = 0;
+    static long long s_start_ms  = 0;
+    static bool      s_loaded    = false;
+    if (!s_loaded) {
+        s_loaded  = true;
+        s_frames  = LoadReplayLog();
+        s_idx     = 0;
+        s_start_ms= SteadyNowMs();
+        if (s_frames.empty()) return false;   // 无日志：接收线程保持空转
+    }
+    const long long elapsed = SteadyNowMs() - s_start_ms;
+    // 追平所有已到期帧（同一时刻的 0x1C0/0x2C0/0x3C0 三连帧逐帧返回，
+    // 调用方 ReceiverLoop 会立刻再次调用）
+    while (s_idx < s_frames.size() && s_frames[s_idx].t_ms <= elapsed) {
+        const ReplayFrame& rf = s_frames[s_idx++];
+        frame.can_id  = rf.id;
+        frame.can_dlc = rf.dlc;
+        std::memset(frame.data, 0, sizeof(frame.data));
+        std::memcpy(frame.data, rf.data, rf.dlc);
+        return true;
+    }
+    if (s_idx >= s_frames.size()) {
+        // 一轮回放结束：从头循环，重新对时
+        s_idx      = 0;
+        s_start_ms = SteadyNowMs();
         return false;
     }
-    // if(text_index_ >= kTestWarningFrames.size()){
-    //     text_index_ = 0;
-    //     return false;
-    // }
-    // auto test_frame = kTestWarningFrames[text_index_];
-    auto test_frame = kHeartTestCmd[1];
-    frame.can_id = test_frame.cobId;
-    frame.can_dlc = 8;
-    std::copy(test_frame.data, test_frame.data + 8, frame.data);
-    text_index_ ++;
-    onTestMode_ = false;
-    return true;
+    // 下一帧还没到期：小睡后由调用方再次轮询
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return false;
 #endif
 }
 

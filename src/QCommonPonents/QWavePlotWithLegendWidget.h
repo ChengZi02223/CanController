@@ -45,19 +45,23 @@ public:
     void showCurveType(bool use_right, WaveCurveType type);
     void tryRefreshLegend();
     void markGapAllCurves();
+    // 只给指定侧(1/2)的曲线末点打 gap（跨周期断开、周期内连续）
+    void markGapSide(int side);
+    // 开启新数据段：旧数据保留显示，新接收的值重新记录、跨段互不连线
+    void beginNewSession();
     // 阶段边界标记透传：时间轴上画竖直虚线并标注阶段名
     void appendMarker(double time, const QString& label);
     void clearMarkers();
     void setLeftYMaxFloor(double maxClamp);
     void setRightYMaxFloor(double maxClamp);
 
-    void setOnOpening(bool opening);
     void setYAxisVisible(int side, bool visible);
-    // 目标开度标记透传（开度模式下左轴上/下半区红色刻度）
-    void setTargetOpening1(double v);   // 阀1目标开度：上半区
-    void setTargetOpening2(double v);   // 阀2目标开度：下半区
-    double targetOpening1() const;
-    double targetOpening2() const;
+    // X轴=开度模式透传：横坐标改为各点开度(0~100)；记录各侧最新开度供数据点携带
+    void setXAxisOpening(bool enable);
+    // 通用X轴模式透传：时间/开度/实时位移/实际电流
+    void setXAxisMode(XAxisMode mode);
+    // 记录某侧最新一帧的开度/实时位移/实际电流透传
+    void setSideRefValues(int side, double opening, double disp, double curr);
 private:
     // 刷新图例：只保留有数据的曲线图例，无数据则销毁
     void refreshLegend();

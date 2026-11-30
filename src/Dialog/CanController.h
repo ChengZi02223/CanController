@@ -23,6 +23,8 @@ private:
     CanController(QWidget* parent = nullptr);
     ~CanController();
     void InitWindow();
+    // 优雅退出：趁 QApplication/事件循环还在时停掉所有后台线程与定时器
+    void closeEvent(QCloseEvent* event) override;
     
     void InitData();
     void InitBasicInfo();

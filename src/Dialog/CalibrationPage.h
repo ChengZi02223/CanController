@@ -12,7 +12,7 @@
 #include "CanDriver.h"
 #include <QTimer>
 
-enum ControlAction {kActNone, kControlSide1, kControlSide2, kControlCurr1, kControlCurr2, kOpenCycle, kCloseStep, kCloseRamp, kMotionActive, kCalib, kConfirmCalib};
+enum ControlAction {kActNone, kControlSide1, kControlSide2, kControlCurr1, kControlCurr2, kOpenCycle, kCloseStep, kCloseRamp, kMotionActive, kCalib, kConfirmCalib, kSawtooth};
 enum CalibState {kEnd, kStart, kConfirm};
 
 enum LoopMode { kOpenLoop, kClosedLoop };
@@ -102,6 +102,11 @@ public:
     void SetChannelCount(const QString& channel_count);
     double GetRampRadio();
     bool WaitCommandsDrained(int timeout_ms = 3000);
+    // 程序退出前的兜底停止（幂等）：趁 QApplication/事件循环还在时，
+    // 停掉循环线程、绘图线程、stay/斜坡定时器。否则 main() 返回后进入
+    // 静态销毁阶段，这些线程仍在运行、Qt 对象在"无事件分发器"状态下被
+    // 析构/启动定时器，控制台报 QBasicTimer::start 相关告警
+    void ForceStopForExit();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -111,6 +116,10 @@ private:
     void InitPageTimer();
     void OpenTimer(LoopSide side);
     void CloseTimer(LoopSide side);
+    // 切换控制侧/开始新检测前使 TPDO 缓存失效：tpdo_2_info_/tpdo_3_info_
+    // 里残留的是上一个阀的数据（解析函数只收当前侧），若不清，新一轮
+    // 检测开头的几帧会把上一阀的结束位置画到当前阀的曲线上
+    void InvalidateTpdoInfo();
 
     QWidget* CreateControlArea();
     QWidget* CreatePIDSettingArea();
@@ -139,6 +148,9 @@ private:
     bool StartLoopCycle();
     void StopLoopCycle();
     void ExecuteLoopCycle();
+    // 锯齿波单侧完整时序：上升(斜坡到目标+工作位停留) → 下降(斜坡回0+中位停留)
+    bool RunSawtoothSide(LoopSide side, int percent, int ramp_ms,
+                         int work_stay, int neutral_stay);
     // 发送一帧开环指令：更新对应侧的 cur_fa_val_X_cmd_ 并推入 CAN
     // 返回 true 表示本帧已确认写入总线（直发模式）或已入队（队列模式）
     bool PushOpenLoopCmd(LoopSide side,
@@ -181,6 +193,8 @@ signals:
     void SendCalibCurrentValue(double value);
     void SendStopReadNMTCmd();
      void SendMarkGapAllCurves();
+    // 只给指定侧(1/2)的曲线末点打 gap：跨周期断开、周期内连续
+    void SendMarkGapSideCurves(int side);
     // 阶段边界标记：往复/循环每个阶段（中位/工作位）开始时发出，
     // 波形图上画竖直虚线并标注阶段名，方便在图上直接读各阶段时长。
     // plot_t 在 worker 线程 emit 前取好（绘图时间轴当前值），
@@ -208,7 +222,9 @@ private slots:
     void OnSaveCalibValueBtnCLicked();
 
     void OnSineWaveBtnClicked();
-    void OnSawtoothWaveBtnClicked();
+    void OnSawtoothWaveBtnClicked(bool checked);
+    // 锯齿波周期执行（在 open_loop_thread_ 线程中运行）
+    void ExecuteSawtoothCycle();
 
     // 位移曲线绘制
     void OnTimePushCmd();
@@ -278,6 +294,7 @@ private:
     QPushButton *ramp_btn_ = nullptr;
     QPushButton *motion_btn_ = nullptr;
     QPushButton *save_pid_btn_ = nullptr;
+    QPushButton *sawtooth_wave_btn_ = nullptr;   // 周期信号区锯齿波
 
     QLineEdit* target_flow_edit_ = nullptr;
 
@@ -305,6 +322,7 @@ private:
     QLineEdit* up_time_edit_ = nullptr;
     QLineEdit* down_time_edit_ = nullptr;
     QLineEdit* stop_time_edit_ = nullptr;
+    QComboBox* mode_select_combo_ = nullptr;   // 1侧/2侧/双侧曲线运动
 
     QWavePlotWithLegendWidget* m_wavePlot = nullptr;
     // 左侧
@@ -315,6 +333,9 @@ private:
     std::mutex m_time_mtx_;
     double m_time = 0.0;
     QDateTime m_time_;
+    // 清除按钮按下后置 true，等绘图线程真正开始计时（OnDrawStayFa 首帧）时才重置，
+    // 避免清除到下次启动绘图之间的空闲间隔被计入 m_time
+    bool m_time_need_reset_ = false;
     // 读取绘图时间轴当前值（与 OnDrawStayFa 的 m_time 同源、同锁）
     double CurrentPlotTime();
     // WavePlotTool* m_waveTool{nullptr};
@@ -323,6 +344,11 @@ private:
 
    QMap<int, int> calib_row_value_;
    int ramp_check_min_ = 10000000;
+   // 闭环斜坡缓降停止判定：到达0%后需确认位移不再变化才停止，
+   // 避免最后一包数据未到就提前结束
+   bool ramp_close_reached_ = false;       // 是否已进入0%误差范围
+   int  ramp_close_stable_cnt_ = 0;        // 连续"位移不变"次数
+   double ramp_close_last_pos_ = -1.0;     // 上次轮询的位移值(<0=无效)
 
    ControlAction control_mode_ = ControlAction::kActNone;
 };

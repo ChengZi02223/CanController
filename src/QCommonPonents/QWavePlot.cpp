@@ -1,5 +1,6 @@
 #include "QWavePlot.h"
 #include <algorithm>
+#include <cmath>
 #include <QFont>
 #include <QWheelEvent>
 #include <QDebug>
@@ -100,9 +101,20 @@ QPen QWavePlotWidget::curvePen(int idx) const
 void QWavePlotWidget::appendData(int curveIndex, double time, double value)
 {
     if(curveIndex <0 || curveIndex >= m_curves.size()) return;
+    // 上一数据段的残留帧（beginNewSession 界限之前）：直接丢弃，
+    // 否则新段开头会接着上一次结束的值画
+    if (time < m_sessionStartT) return;
     auto& curve = m_curves[curveIndex];
     bool wasEmpty = curve.points.isEmpty();
-    curve.points.push_back(WaveDataPoint(time, value));
+    WaveDataPoint pt(time, value);
+    pt.session = m_sessionId;
+    // 记录该采样时刻所属阀侧的开度/实时位移/实际电流，供各X轴模式作横坐标
+    if (curve.side >= 1 && curve.side <= 2) {
+        pt.xref     = m_sideOpening[curve.side];
+        pt.xrefDisp = m_sideDisp[curve.side];
+        pt.xrefCurr = m_sideCurr[curve.side];
+    }
+    curve.points.push_back(pt);
     while(curve.points.size() > m_maxPoints)
     {
         curve.points.removeFirst();
@@ -115,11 +127,20 @@ void QWavePlotWidget::appendData(int curveIndex, double time, double value)
 }
 
 void QWavePlotWidget::appendData(int side, WaveCurveType type, double time, double value) {
+    // 上一数据段的残留帧：直接丢弃
+    if (time < m_sessionStartT) return;
     for(int idx=0; idx<m_curves.size(); idx++) {
         auto& curr_c = m_curves[idx];
         if(curr_c.side == side && curr_c.type == type){
             bool wasEmpty = curr_c.points.isEmpty();
-            curr_c.points.push_back(WaveDataPoint(time, value));
+            WaveDataPoint pt(time, value);
+            pt.session = m_sessionId;
+            if (side >= 1 && side <= 2) {
+                pt.xref     = m_sideOpening[side];
+                pt.xrefDisp = m_sideDisp[side];
+                pt.xrefCurr = m_sideCurr[side];
+            }
+            curr_c.points.push_back(pt);
             if (wasEmpty && !curr_c.points.isEmpty()) {
                 emit sigCurveFirstData(idx); //正确：发射当前曲线idx
             }
@@ -129,11 +150,20 @@ void QWavePlotWidget::appendData(int side, WaveCurveType type, double time, doub
 }
 
 void QWavePlotWidget::appendDataByType(WaveCurveType type, double time, double value) {
+    // 上一数据段的残留帧：直接丢弃
+    if (time < m_sessionStartT) return;
     for(int idx=0; idx<m_curves.size(); idx++) {
         auto& curr_c = m_curves[idx];
         if(curr_c.type != type) continue;
         bool wasEmpty = curr_c.points.isEmpty();
-        curr_c.points.push_back(WaveDataPoint(time, value));
+        WaveDataPoint pt(time, value);
+        pt.session = m_sessionId;
+        if (curr_c.side >= 1 && curr_c.side <= 2) {
+            pt.xref     = m_sideOpening[curr_c.side];
+            pt.xrefDisp = m_sideDisp[curr_c.side];
+            pt.xrefCurr = m_sideCurr[curr_c.side];
+        }
+        curr_c.points.push_back(pt);
         while(curr_c.points.size() > m_maxPoints)
         {
             curr_c.points.removeFirst();
@@ -157,11 +187,23 @@ void QWavePlotWidget::setTimeWindow(double sec)
 
 void QWavePlotWidget::clearAll()
 {
-    for(auto& c : m_curves)
+    for(int i = 0; i < m_curves.size(); ++i)
     {
-        c.points.clear();
+        m_curves[i].points.clear();
+        // 可见性恢复为"当前轴选择"的类型（showCurveType 记录），而不是
+        // 编译期默认值——否则用户切换轴类型后按清除，曲线会退回默认的
+        // PWM/实时位移，与下拉框显示的选择脱节（现场反馈的问题）。
+        // 初始状态下 m_leftSelType/m_rightSelType 与默认可见曲线一致，
+        // 行为不变。
+        if (m_curves[i].useRightY)
+            m_curves[i].visible = (m_curves[i].type == m_rightSelType);
+        else
+            m_curves[i].visible = (m_curves[i].type == m_leftSelType);
     }
     m_markers.clear();
+    // 清除后无旧数据可残留：解除段时间界限，否则清除后 m_time 归零的
+    // 新点会被"早于界限"误丢，曲线长时间画不出来
+    m_sessionStartT = -1e20;
     update();
 // 清空数据同时重置滚动偏移、恢复自动跟随
     m_viewTimeOffset = 0.0;
@@ -215,6 +257,12 @@ void QWavePlotWidget::setAllCurveVisible(bool visible)
 }
 
 void QWavePlotWidget::showCurveType(bool use_right, WaveCurveType type) {
+    // 记录当前轴选中的类型，供 clearAll 恢复可见性时使用
+    if (use_right) {
+        m_rightSelType = type;
+    } else {
+        m_leftSelType = type;
+    }
     for(auto& crv : m_curves) {
         if(crv.useRightY != use_right) {
             continue;
@@ -224,51 +272,22 @@ void QWavePlotWidget::showCurveType(bool use_right, WaveCurveType type) {
     update();
 }
 
-// 轴标签 -> 曲线类型（顺序与 CalibrationPage 的 y_axis_labels 一致，即 WaveCurveType 枚举顺序）
-static WaveCurveType LabelToCurveType(const QString& label) {
-    static const QVector<QPair<QString, WaveCurveType>> kMap = {
-        {"阀芯实时位移",     WaveCurveType::kRealDisp},
-        {"位移闭环控制偏差", WaveCurveType::kCloseLoopErr},
-        {"最终需求值",       WaveCurveType::kDemandVal},
-        {"PWM输出占空比",    WaveCurveType::kPWMRatio},
-        {"电磁铁实际电流",   WaveCurveType::kRealCurrent},
-        {"电磁铁目标电流",   WaveCurveType::kTargetCurrent},
-        {"开度",             WaveCurveType::kOpening},
-    };
-    for (const auto& p : kMap)
-        if (p.first == label)
-            return p.second;
-    return WaveCurveType::kPWMRatio;  // 兜底：默认左轴类型
+void QWavePlotWidget::setXAxisOpening(bool enable) {
+    m_xMode = enable ? XAxisMode::kOpening : XAxisMode::kTime;
+    update();
 }
 
-void QWavePlotWidget::setOnOpening(bool opening) {
-    on_opening_ = opening;
-    if (opening) {
-        // 进入开度模式：只显示 kOpening 曲线，其余全部隐藏
-        for (auto& c : m_curves)
-            c.visible = (c.type == WaveCurveType::kOpening);
-    } else {
-        // 退出开度模式：按当前左右轴类型恢复显示
-        const WaveCurveType left_type = LabelToCurveType(m_axisCfg.left_y);
-        const WaveCurveType right_type = LabelToCurveType(m_axisCfg.right_y);
-        for (auto& c : m_curves)
-            c.visible = c.useRightY ? (c.type == right_type) : (c.type == left_type);
-    }
-
-    // 量程：左右轴无条件同步设置（开度可能从任一侧下拉框进入，另一侧轴虽隐藏，
-    // 退出时也必须恢复，否则重新显示时量程残留 ±100）
-    if(opening) {
-        setLeftYRange(-100, 100);
-        setRightYRange(-100, 100);
-    } else {
-        // 从开度切回普通模式：最小值恢复为0，最大值取上方输入框同步的 floor 值
-        double l_target = m_leftYMaxFloor > 1e-9 ? m_leftYMaxFloor : m_leftYMax;
-        setLeftYRange(0, l_target);
-        double r_target = m_rightYMaxFloor > 1e-9 ? m_rightYMaxFloor : m_rightYMax;
-        setRightYRange(0, r_target);
-    }
-
+void QWavePlotWidget::setXAxisMode(XAxisMode mode) {
+    m_xMode = mode;
     update();
+}
+
+void QWavePlotWidget::setSideRefValues(int side, double opening, double disp, double curr) {
+    if (side >= 1 && side <= 2) {
+        m_sideOpening[side] = opening;
+        m_sideDisp[side]    = disp;
+        m_sideCurr[side]    = curr;
+    }
 }
 
 void QWavePlotWidget::setYAxisVisible(int side, bool visible) {
@@ -277,16 +296,6 @@ void QWavePlotWidget::setYAxisVisible(int side, bool visible) {
     } else if(side == 2) {
         right_y_visible_ = visible;
     }
-}
-
-void QWavePlotWidget::setTargetOpening1(double v) {
-    m_targetOpening1 = v;
-    update();
-}
-
-void QWavePlotWidget::setTargetOpening2(double v) {
-    m_targetOpening2 = v;
-    update();
 }
 // double QWavePlotWidget::timeToX(double t, double tMaxView, double plotWidth)
 // {
@@ -372,8 +381,18 @@ void QWavePlotWidget::paintEvent(QPaintEvent *event)
     double leftMin, leftMax, rightMin, rightMax;
     calcDataRange(tLatest, leftMin, leftMax, rightMin, rightMax);
 
-    // 计算当前可视时间窗口
-    getViewTimeRange(tLatest, ctx.viewMin, ctx.viewMax);
+    // 计算当前可视窗口：X轴模式按模式取值，时间轴模式跟随最新数据
+    if (m_xMode == XAxisMode::kOpening) {
+        ctx.viewMin = 0.0;
+        ctx.viewMax = 100.0;          // 开度固定 0~100%
+    } else if (m_xMode == XAxisMode::kDisp) {
+        ctx.viewMin = 0.0;
+        ctx.viewMax = 170.0;          // 实时位移固定 0~170mm（0x6301 量程）
+    } else if (m_xMode == XAxisMode::kCurr) {
+        calcXRefRange(ctx.viewMin, ctx.viewMax);   // 实际电流自适应
+    } else {
+        getViewTimeRange(tLatest, ctx.viewMin, ctx.viewMax);
+    }
 
     updateAutoYRange(leftMin, leftMax, rightMin, rightMax);
 
@@ -383,16 +402,11 @@ void QWavePlotWidget::paintEvent(QPaintEvent *event)
     // ========= X轴（使用viewMin ~ viewMax） =========
     auto xTicks = genTicks(ctx.viewMin, ctx.viewMax, 6, false);
     drawXAxis(ctx, xTicks);
-    
+
     // 左右Y轴（刻度、标签、旋转标题）
-    const int y_tick_count = on_opening_ ? 9 : 6;
-    auto leftYTicks = genTicks(m_leftYMin, m_leftYMax, y_tick_count);
-    drawYAxisSide(ctx, m_leftYMin, m_leftYMax, y_tick_count, false);
-    drawYAxisSide(ctx, m_rightYMin, m_rightYMax, y_tick_count, true);
-
-    // 目标开度红色刻度标记（左/右轴，开度模式）
-    drawOpeningMarkers(ctx);
-
+    auto leftYTicks = genTicks(m_leftYMin, m_leftYMax, 6);
+    drawYAxisSide(ctx, m_leftYMin, m_leftYMax, 6, false);
+    drawYAxisSide(ctx, m_rightYMin, m_rightYMax, 6, true);
 
     // 网格线
     drawGrid(ctx, xTicks, leftYTicks);
@@ -447,25 +461,20 @@ void QWavePlotWidget::drawXAxis(PaintCtx& ctx, const QVector<double>& xTicks)
 {
     QPainter& painter = *ctx.painter;
     painter.setPen(QPen(Qt::black, 1));
-    int x_tick_h = m_marginTop + ctx.plotH;
-    int x_axis_h = ctx.h - m_marginBottom;
-    if (on_opening_) {
-        // 开度模式：x轴移到绘图区中间
-        x_tick_h = ctx.plotH / 2 + m_marginTop;
-        x_axis_h = x_tick_h;
-        painter.drawLine(QPointF(m_marginLeft, x_tick_h), QPointF(m_marginLeft + ctx.plotW, x_tick_h));
-    }
+    const int x_axis_h = ctx.h - m_marginBottom;   // 底部X轴位置
+
     bool first_indx = true;
     for (double tick : xTicks)
     {
         double x = timeToX(tick, ctx.viewMin, ctx.viewMax, ctx.plotW);
-        painter.drawLine(QPointF(x, x_tick_h), QPointF(x, x_tick_h + 6));
+        painter.drawLine(QPointF(x, x_axis_h), QPointF(x, x_axis_h + 6));
         double x_text_x = first_indx ? x - 10 : x - 25;
         if (m_axisCfg.bottom_x_unit == AxisUnit::kms) {
-            painter.drawText(QRectF(x_text_x, x_tick_h + 8, 50, 20), Qt::AlignHCenter,
+            painter.drawText(QRectF(x_text_x, x_axis_h + 8, 50, 20), Qt::AlignHCenter,
                              QString::number(static_cast<int>(tick * 1000)));  // ms
         } else {
-            painter.drawText(QRectF(x_text_x, x_tick_h + 8, 50, 20), Qt::AlignHCenter,
+            // 时间(s) 与 开度(%) 均按数值绘制
+            painter.drawText(QRectF(x_text_x, x_axis_h + 8, 50, 20), Qt::AlignHCenter,
                              QString::number(tick, 'f', 1));
         }
         first_indx = false;
@@ -491,11 +500,7 @@ void QWavePlotWidget::drawYAxisSide(PaintCtx& ctx, double yMin, double yMax, int
             painter.drawLine(QPointF(axisX, y), QPointF(axisX + 6, y));
         else
             painter.drawLine(QPointF(axisX - 6, y), QPointF(axisX, y));
-        // on_opening_ 模式下 0 刻度压在中间 x 轴上，不显示标签
-        if (on_opening_ && std::abs(tick) < 1e-9)
-            continue;
-        QString tick_text = on_opening_ ? QString::number(std::abs(tick))
-                                        : QString::number(tick, 'f', 2);
+        const QString tick_text = QString::number(tick, 'f', 2);
         if (right)
             painter.drawText(QRectF(ctx.w - m_marginRight + 8, y - 10, m_marginRight - 10, 20),
                              Qt::AlignLeft|Qt::AlignVCenter, tick_text);
@@ -526,45 +531,6 @@ void QWavePlotWidget::drawRotatedAxisLabel(QPainter& painter, const QRect& rect,
     painter.restore();
 }
 
-void QWavePlotWidget::drawOpeningMarkers(PaintCtx& ctx)
-{
-    if (!on_opening_)
-        return;
-
-    QPainter& painter = *ctx.painter;
-    painter.save();
-    painter.setPen(QPen(Qt::red, 2));
-    // 限幅到绘图区内，避免标记画出外框
-    auto clampY = [&](double y) { return qBound<double>(m_marginTop, y, m_marginTop + ctx.plotH); };
-
-    if (left_y_visible_) {
-        // 阀1目标开度：中线上方；阀2目标开度：中线下方（显示层取负）
-        const double ly1 = clampY(valueToY(m_targetOpening1, m_leftYMin, m_leftYMax, ctx.plotH));
-        drawOpeningMarker(painter, m_marginLeft, ly1, "阀1目标开度", false);
-        const double ly2 = clampY(valueToY(-m_targetOpening2, m_leftYMin, m_leftYMax, ctx.plotH));
-        drawOpeningMarker(painter, m_marginLeft, ly2, "阀2目标开度", false);
-    }
-    if (right_y_visible_) {
-        const double axisX = m_marginLeft + ctx.plotW;
-        const double ry1 = clampY(valueToY(m_targetOpening1, m_rightYMin, m_rightYMax, ctx.plotH));
-        drawOpeningMarker(painter, axisX, ry1, "阀1目标开度", true);
-        const double ry2 = clampY(valueToY(-m_targetOpening2, m_rightYMin, m_rightYMax, ctx.plotH));
-        drawOpeningMarker(painter, axisX, ry2, "阀2目标开度", true);
-    }
-    painter.restore();
-}
-
-void QWavePlotWidget::drawOpeningMarker(QPainter& painter, double axisX, double y, const QString& text, bool right)
-{
-    // 刻度线从轴线向绘图区内部伸入
-    const double dir = right ? -1.0 : 1.0;
-    painter.drawLine(QPointF(axisX, y), QPointF(axisX + dir * 14, y));
-    // 文字画在轴线内侧
-    const QRectF text_rect = right ? QRectF(axisX - 16 - 90, y - 9, 90, 18)
-                                   : QRectF(axisX + 16, y - 9, 90, 18);
-    painter.drawText(text_rect, right ? Qt::AlignRight|Qt::AlignVCenter : Qt::AlignLeft|Qt::AlignVCenter, text);
-}
-
 void QWavePlotWidget::drawGrid(PaintCtx& ctx, const QVector<double>& xTicks, const QVector<double>& leftYTicks)
 {
     QPainter& painter = *ctx.painter;
@@ -584,10 +550,7 @@ void QWavePlotWidget::drawGrid(PaintCtx& ctx, const QVector<double>& xTicks, con
 void QWavePlotWidget::drawCurves(PaintCtx& ctx)
 {
     for (const auto& crv : m_curves) {
-        // on_opening_ 模式下只显示 kOpening 曲线
         if (!crv.visible || crv.points.size() < 2)
-            continue;
-        if (on_opening_ && crv.type != WaveCurveType::kOpening)
             continue;
         drawSingleCurve(ctx, crv);
     }
@@ -599,45 +562,73 @@ void QWavePlotWidget::drawCurves(PaintCtx& ctx)
 static constexpr double kSideBridgeMaxGapSec = 1.5;
 
 // ============ 换侧衔接（纯显示层，不修改任何数据点） ============
-// 1 侧最后一个采样点与 2 侧第一个采样点之间存在采样轮询造成的横向空隙，
-// 这里在绘制阶段对每对同类型曲线补一条连接线段：数据、采样管线都不动。
+// 多周期循环（开环循环/往复/锯齿波）中每个周期末点都打 gap（同侧跨周期不连线），
+// 这里在绘制阶段补画"换侧衔接线"：每条曲线的每个 gap 末点（该侧周期结束），
+// 连接到另一侧同类型曲线中紧随其后的第一个点（该侧下一周期开始），
+// 时间差 ≤ kSideBridgeMaxGapSec 才连，使图像跨周期整体视觉连续。
+// 停止/长时间断开（时间差超阈值）不会误连。
 void QWavePlotWidget::drawSideBridges(PaintCtx& ctx)
 {
+    // X轴模式（开度/位移/电流）下横坐标不是时间，1/2侧之间的时间空隙没有意义，不画衔接线
+    if (m_xMode != XAxisMode::kTime)
+        return;
+
     QPainter& painter = *ctx.painter;
-    for (const auto& crvA : m_curves) {
-        if (crvA.side != 1 || !crvA.visible || crvA.points.isEmpty())
+    // 预先把两侧曲线按 side 分组索引，避免 O(n^2) 全表扫描
+    for (const auto& crvFrom : m_curves) {
+        if (!crvFrom.visible || crvFrom.points.isEmpty())
             continue;
-        if (on_opening_ && crvA.type != WaveCurveType::kOpening)
-            continue;
-        for (const auto& crvB : m_curves) {
-            if (crvB.side != 2 || crvB.type != crvA.type ||
-                !crvB.visible || crvB.points.isEmpty())
-                continue;
-            if (on_opening_ && crvB.type != WaveCurveType::kOpening)
+        for (const auto& crvTo : m_curves) {
+            // 只在"另一侧同类型"曲线之间衔接
+            if (crvTo.side == crvFrom.side || crvTo.type != crvFrom.type ||
+                !crvTo.visible || crvTo.points.isEmpty())
                 continue;
 
-            const WaveDataPoint& last  = crvA.points.last();
-            const WaveDataPoint& first = crvB.points.first();
-            const double gap = first.t - last.t;
-            if (gap <= 0.0 || gap > kSideBridgeMaxGapSec)
-                continue;
-            // 两端都完全在可视窗口外时不画
-            if ((last.t < ctx.viewMin && first.t < ctx.viewMin) ||
-                (last.t > ctx.viewMax && first.t > ctx.viewMax))
-                continue;
-
-            const double x0 = timeToX(last.t,  ctx.viewMin, ctx.viewMax, ctx.plotW);
-            const double x1 = timeToX(first.t, ctx.viewMin, ctx.viewMax, ctx.plotW);
-            const double y0 = crvA.useRightY
-                ? valueToY(displayValue(crvA, last.val),  m_rightYMin, m_rightYMax, ctx.plotH)
-                : valueToY(displayValue(crvA, last.val),  m_leftYMin,  m_leftYMax,  ctx.plotH);
-            const double y1 = crvB.useRightY
-                ? valueToY(displayValue(crvB, first.val), m_rightYMin, m_rightYMax, ctx.plotH)
-                : valueToY(displayValue(crvB, first.val), m_leftYMin,  m_leftYMax,  ctx.plotH);
-
-            painter.setPen(crvA.pen);
-            painter.drawLine(QPointF(x0, y0), QPointF(x1, y1));
+            drawSideBridgeSegments(ctx, painter, crvFrom, crvTo);
         }
+    }
+}
+
+// from 曲线的每个 gap 末点 → to 曲线中紧随其后的第一个点，画换侧衔接短线
+void QWavePlotWidget::drawSideBridgeSegments(PaintCtx& ctx, QPainter& painter,
+                                             const WaveCurve& from, const WaveCurve& to)
+{
+    for (const auto& p : from.points) {
+        if (!p.isGap)
+            continue;
+        // 在 to 中找第一个 t >= p.t 的点（两点都按时间升序，线性查找即可，
+        // gap 点数量 = 周期数，量级很小）
+        int j = 0;
+        for (; j < to.points.size(); ++j) {
+            if (to.points[j].t >= p.t)
+                break;
+        }
+        if (j >= to.points.size())
+            continue;
+        const WaveDataPoint& q = to.points[j];
+        // 衔接线只连同一数据段内的换侧（循环周期之间）；跨段（新一轮
+        // 检测）绝不衔接，否则新段开头会接着上一段结束的位置画
+        if (p.session != q.session)
+            continue;
+        const double gap = q.t - p.t;
+        if (gap <= 0.0 || gap > kSideBridgeMaxGapSec)
+            continue;
+        // 两端都完全在可视窗口外时不画
+        if ((p.t < ctx.viewMin && q.t < ctx.viewMin) ||
+            (p.t > ctx.viewMax && q.t > ctx.viewMax))
+            continue;
+
+        const double x0 = timeToX(p.t, ctx.viewMin, ctx.viewMax, ctx.plotW);
+        const double x1 = timeToX(q.t, ctx.viewMin, ctx.viewMax, ctx.plotW);
+        const double y0 = from.useRightY
+            ? valueToY(p.val, m_rightYMin, m_rightYMax, ctx.plotH)
+            : valueToY(p.val, m_leftYMin,  m_leftYMax,  ctx.plotH);
+        const double y1 = to.useRightY
+            ? valueToY(q.val, m_rightYMin, m_rightYMax, ctx.plotH)
+            : valueToY(q.val, m_leftYMin,  m_leftYMax,  ctx.plotH);
+
+        painter.setPen(from.pen);
+        painter.drawLine(QPointF(x0, y0), QPointF(x1, y1));
     }
 }
 
@@ -647,12 +638,36 @@ void QWavePlotWidget::drawSingleCurve(PaintCtx& ctx, const WaveCurve& crv)
     painter.setPen(crv.pen);
 
     auto getPixel = [&](const WaveDataPoint& dp)->QPointF{
-        double x = timeToX(dp.t, ctx.viewMin, ctx.viewMax, ctx.plotW);
-        double val = displayValue(crv, dp.val);
-        double y = crv.useRightY ? valueToY(val, m_rightYMin, m_rightYMax, ctx.plotH)
-                                 : valueToY(val, m_leftYMin, m_leftYMax, ctx.plotH);
+        double x = timeToX(xValueOf(dp), ctx.viewMin, ctx.viewMax, ctx.plotW);
+        double y = crv.useRightY ? valueToY(dp.val, m_rightYMin, m_rightYMax, ctx.plotH)
+                                 : valueToY(dp.val, m_leftYMin, m_leftYMax, ctx.plotH);
         return QPointF(x, y);
     };
+
+    const auto& pts = crv.points;
+
+    if (m_xMode != XAxisMode::kTime) {
+        // X轴模式（开度/实时位移/实际电流）：横坐标取各点记录的对应参考值。
+        // 参考值随时间非单调，不做边界裁剪插值，只画两端都有值且都落在视野内的线段
+        for (int i = 0; i < pts.size() - 1; ++i)
+        {
+            const WaveDataPoint& p0 = pts[i];
+            const WaveDataPoint& p1 = pts[i+1];
+            if (p0.isGap) continue;
+            // 跨数据段（beginNewSession 前后）不连线：旧段照常显示，
+            // 新段从新接收的值重新画
+            if (p0.session != p1.session) continue;
+            const double x0v = xValueOf(p0);
+            const double x1v = xValueOf(p1);
+            if (std::isnan(x0v) || std::isnan(x1v)) continue;
+            if (x0v < ctx.viewMin || x0v > ctx.viewMax ||
+                x1v < ctx.viewMin || x1v > ctx.viewMax)
+                continue;
+            painter.drawLine(getPixel(p0), getPixel(p1));
+        }
+        drawCurveLastValue(ctx, crv);
+        return;
+    }
 
     // 线性插值求t=clipT处的val
     auto interpVal = [](double t0, double v0, double t1, double v1, double clipT)->double{
@@ -660,12 +675,13 @@ void QWavePlotWidget::drawSingleCurve(PaintCtx& ctx, const WaveCurve& crv)
         return v0 + alpha * (v1 - v0);
     };
 
-    const auto& pts = crv.points;
     for (int i = 0; i < pts.size() - 1; ++i)
     {
         const WaveDataPoint& p0 = pts[i];
         const WaveDataPoint& p1 = pts[i+1];
         if (p0.isGap) continue;
+        // 跨数据段不连线：旧段照常显示，新段从新接收的值重新画
+        if (p0.session != p1.session) continue;
         const bool p0In = (p0.t >= ctx.viewMin - 1e-12) && (p0.t <= ctx.viewMax + 1e-12);
         const bool p1In = (p1.t >= ctx.viewMin - 1e-12) && (p1.t <= ctx.viewMax + 1e-12);
 
@@ -709,30 +725,30 @@ void QWavePlotWidget::drawCurveLastValue(PaintCtx& ctx, const WaveCurve& crv)
 {
     QPainter& painter = *ctx.painter;
     const double dp_v = crv.points.back().val;
-    // on_opening_ 模式下 2 侧开度显示在中线下方，但数值标注仍显示原始正值
-    const double disp_v = displayValue(crv, dp_v);
-    const QString val_text = on_opening_ ? QString::number(std::abs(dp_v), 'f', 2)
-                                         : QString::number(dp_v, 'f', 2);
+    const QString val_text = QString::number(dp_v, 'f', 2);
     double y;
     if (crv.useRightY) {
-        y = valueToY(disp_v, m_rightYMin, m_rightYMax, ctx.plotH);
+        y = valueToY(dp_v, m_rightYMin, m_rightYMax, ctx.plotH);
         painter.drawLine(QPointF(m_marginLeft + ctx.plotW, y), QPointF(m_marginLeft + ctx.plotW + 5, y));
         painter.drawText(QRectF(ctx.w - m_marginRight + 8, y, m_marginRight - 10, 20),
                          Qt::AlignLeft|Qt::AlignVCenter, val_text);
     } else {
-        y = valueToY(disp_v, m_leftYMin, m_leftYMax, ctx.plotH);
+        y = valueToY(dp_v, m_leftYMin, m_leftYMax, ctx.plotH);
         painter.drawLine(QPointF(m_marginLeft - 5, y), QPointF(m_marginLeft, y));
         painter.drawText(QRectF(0, y - 10, m_marginLeft - 8, 20),
                          Qt::AlignRight|Qt::AlignVCenter, val_text);
     }
 }
 
-double QWavePlotWidget::displayValue(const WaveCurve& crv, double val) const
+double QWavePlotWidget::xValueOf(const WaveDataPoint& dp) const
 {
-    // on_opening_ 模式：1侧开度画在中线上方，2侧开度取负画在中线下方（仅显示层，不改原始数据）
-    if (on_opening_ && crv.type == WaveCurveType::kOpening && crv.side == 2)
-        return -val;
-    return val;
+    // X轴模式：横坐标用点记录的参考值（开度/实时位移/实际电流）；否则用时间
+    switch (m_xMode) {
+        case XAxisMode::kOpening: return dp.xref;
+        case XAxisMode::kDisp:    return dp.xrefDisp;
+        case XAxisMode::kCurr:    return dp.xrefCurr;
+        default:                  return dp.t;
+    }
 }
 
 
@@ -788,10 +804,8 @@ QString QWavePlotWidget::formatAxisValue(double v, bool yAxis) const
     if (!yAxis) {
         if (m_axisCfg.bottom_x_unit == AxisUnit::kms)
             return QString::number(static_cast<int>(v * 1000));   // ms
-        return QString::number(v, 'f', 1);                        // s
+        return QString::number(v, 'f', 1);                        // s / 开度%
     }
-    if (on_opening_)
-        return QString::number(std::abs(v));                      // 开度取绝对值
     return QString::number(v, 'f', 2);
 }
 
@@ -835,6 +849,7 @@ void QWavePlotWidget::drawCrosshair(PaintCtx& ctx)
     const double tagX = qBound<double>(0, cx - 28, ctx.w - 56);
     drawTag(QRectF(tagX, y1 + 8, 56, 16), formatAxisValue(t, false), Qt::AlignCenter);
 
+    // Y 轴数值文本：按各轴量程正常格式化
     // 左 Y 轴：光标处的数值
     if (left_y_visible_) {
         const double v = yToValue(cy, m_leftYMin, m_leftYMax, ctx.plotH);
@@ -863,6 +878,37 @@ void QWavePlotWidget::markGapAllCurves()
     for (auto& crv : m_curves)
     {
         if (!crv.points.isEmpty())
+        {
+            crv.points.back().isGap = true;
+        }
+    }
+    update();
+}
+
+void QWavePlotWidget::beginNewSession()
+{
+    ++m_sessionId;
+    // 新段的时间下界：当前所有曲线的最大末点时间。界限之前的点属于
+    // 上一段的残留帧（打完断点后仍在排队的旧帧），appendData 直接丢弃，
+    // 防止新段开头接着上一次结束的值画。曲线为空（刚清除过）则不设界限，
+    // 否则清除后 m_time 归零的新点会被误丢
+    double lastT = -1e20;
+    for (const auto& crv : m_curves) {
+        if (!crv.points.isEmpty())
+            lastT = std::max(lastT, crv.points.back().t);
+    }
+    m_sessionStartT = (lastT > -1e19) ? (lastT + 1e-6) : -1e20;
+    markGapAllCurves();
+    update();
+}
+
+void QWavePlotWidget::markGapSide(int side)
+{
+    // 只给指定侧的曲线末点打 gap：该侧下一周期的首点不与前点连线，
+    // 周期内数据保持连续；另一侧曲线不受影响
+    for (auto& crv : m_curves)
+    {
+        if (crv.side == side && !crv.points.isEmpty())
         {
             crv.points.back().isGap = true;
         }
@@ -959,8 +1005,40 @@ void QWavePlotWidget::getViewTimeRange(double tLatest, double &viewMin, double &
     }
 }
 
+void QWavePlotWidget::calcXRefRange(double& xMin, double& xMax)
+{
+    // 遍历所有可见曲线点的 xrefCurr 求最小/最大值（NaN 点跳过）
+    double lo = std::numeric_limits<double>::max();
+    double hi = std::numeric_limits<double>::lowest();
+    for (const auto& c : m_curves) {
+        if (!c.visible) continue;
+        for (const auto& p : c.points) {
+            if (std::isnan(p.xrefCurr)) continue;
+            if (p.xrefCurr < lo) lo = p.xrefCurr;
+            if (p.xrefCurr > hi) hi = p.xrefCurr;
+        }
+    }
+    if (lo > hi) {
+        // 无有效数据：给默认量程
+        xMin = 0.0;
+        xMax = 1000.0;
+        return;
+    }
+    // 5% 边距 + 最小跨度保护，避免数据未铺开时刻度过密
+    const double pad = std::max((hi - lo) * 0.05, 5.0);
+    xMin = std::max(0.0, lo - pad);
+    xMax = hi + pad;
+}
+
 void QWavePlotWidget::wheelEvent(QWheelEvent *event)
 {
+    // X轴模式（开度/位移/电流）：横坐标不是时间，无滚动浏览概念
+    if (m_xMode != XAxisMode::kTime)
+    {
+        QWidget::wheelEvent(event);
+        return;
+    }
+
     int delta = event->angleDelta().y();
     if (delta == 0)
     {
